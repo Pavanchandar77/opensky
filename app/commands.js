@@ -6,6 +6,7 @@ const {
 } = require("./languages");
 const { shortcut } = require("./shortcuts");
 const { windowsApps } = require("./windows-apps");
+const { normalizeAnnotation, ANNOTATION_KINDS } = require("./annotations");
 const folders = ["desktop", "downloads", "documents", "pictures", "videos"];
 const programs = {
   calendar: ["Calendar", "outlookcal:"],
@@ -157,11 +158,145 @@ const chineseCommands = (language = "auto") =>
   ["auto", "zh", "zh-Hans", "zh-Hant"].includes(language);
 const arrows = { 左: "left", 右: "right", 上: "up", 下: "down" };
 
+function parseLocalAnnotation(trimmed) {
+  if (
+    /^(?:annotate|highlight)\s+clear$/i.test(trimmed) ||
+    /^clear\s+annotations?$/i.test(trimmed)
+  )
+    return { action: "annotate", kind: "clear" };
+
+  const typed =
+    /^(?:annotate|highlight)\s+(box|arrow|ring|callout)(?:\s+([\s\S]+))?$/i.exec(
+      trimmed,
+    );
+  if (typed) {
+    const kind = typed[1].toLowerCase();
+    const rest = (typed[2] || "").trim();
+    const four =
+      /^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+([\s\S]+))?$/.exec(
+        rest,
+      );
+    const two = /^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+([\s\S]+))?$/.exec(
+      rest,
+    );
+    let candidate;
+    if (kind === "box" && four) {
+      candidate = {
+        action: "annotate",
+        kind,
+        x: +four[1],
+        y: +four[2],
+        w: +four[3],
+        h: +four[4],
+        ...(four[5]?.trim() && { text: four[5].trim() }),
+      };
+    } else if (kind === "arrow" && four) {
+      candidate = {
+        action: "annotate",
+        kind,
+        fromX: +four[1],
+        fromY: +four[2],
+        x: +four[3],
+        y: +four[4],
+        ...(four[5]?.trim() && { text: four[5].trim() }),
+      };
+    } else if (
+      (kind === "arrow" || kind === "ring" || kind === "callout") &&
+      two
+    ) {
+      candidate = {
+        action: "annotate",
+        kind,
+        x: +two[1],
+        y: +two[2],
+        ...(two[3]?.trim() && { text: two[3].trim() }),
+      };
+    } else if (kind === "callout" && rest) {
+      candidate = {
+        action: "annotate",
+        kind,
+        x: 500,
+        y: 400,
+        text: rest,
+      };
+    } else if ((kind === "ring" || kind === "arrow") && !rest) {
+      candidate = { action: "annotate", kind, x: 500, y: 400 };
+    }
+    if (candidate) {
+      try {
+        return { action: "annotate", ...normalizeAnnotation(candidate) };
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  const coords =
+    /^highlight\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?))?(?:\s+([\s\S]+))?$/i.exec(
+      trimmed,
+    );
+  if (coords) {
+    const candidate =
+      coords[3] != null
+        ? {
+            action: "annotate",
+            kind: "box",
+            x: +coords[1],
+            y: +coords[2],
+            w: +coords[3],
+            h: +coords[4],
+            ...(coords[5]?.trim() && { text: coords[5].trim() }),
+          }
+        : {
+            action: "annotate",
+            kind: "ring",
+            x: +coords[1],
+            y: +coords[2],
+            ...(coords[5]?.trim() && { text: coords[5].trim() }),
+          };
+    try {
+      return { action: "annotate", ...normalizeAnnotation(candidate) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  const bare = /^annotate\s+([\s\S]+)$/i.exec(trimmed);
+  if (bare && bare[1].trim()) {
+    const two = /^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+([\s\S]+))?$/.exec(
+      bare[1].trim(),
+    );
+    const candidate = two
+      ? {
+          action: "annotate",
+          kind: two[3]?.trim() ? "callout" : "ring",
+          x: +two[1],
+          y: +two[2],
+          ...(two[3]?.trim() && { text: two[3].trim() }),
+        }
+      : {
+          action: "annotate",
+          kind: "callout",
+          x: 500,
+          y: 400,
+          text: bare[1].trim(),
+        };
+    try {
+      return { action: "annotate", ...normalizeAnnotation(candidate) };
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 function local(input, language, platform = process.platform) {
   const typed = /^type ([\s\S]+)$/i.exec(input.trimStart());
   if (typed && typed[1].trim()) return { action: "type", text: typed[1] };
   const label = /^label ([\s\S]+)$/i.exec(input.trim());
   if (label) return { action: "label", text: label[1], x: 500, y: 400 };
+  const annotation = parseLocalAnnotation(input.trim());
+  if (annotation) return annotation;
   if (chineseCommands(language)) {
     if (
       /^(?:打开|打開|开启|開啟) *(?:Google +)?Chrome[。！.!]?$/i.test(
@@ -297,6 +432,7 @@ const actions = [
   "label",
   "box",
   "line",
+  "annotate",
   "copy_region",
   "record",
   "wait",
@@ -346,6 +482,26 @@ const tool = {
             seconds: {
               type: "number",
               description: "Recording length, 1–15 seconds",
+            },
+            kind: {
+              type: "string",
+              enum: ANNOTATION_KINDS,
+              description: "For annotate: box, arrow, ring, callout, or clear.",
+            },
+            fromX: number,
+            fromY: number,
+            radius: { type: "number", minimum: 1, maximum: 500 },
+            color: {
+              type: "string",
+              description:
+                "Optional annotation color token (accent, sky, ice, ok, warn, stop, primary) or #RGB/#RRGGBB.",
+            },
+            durationMs: {
+              type: "integer",
+              minimum: 0,
+              maximum: 15000,
+              description:
+                "Optional annotation duration in milliseconds (500–15000, or 0 to persist until cleared).",
             },
             effect: {
               type: "string",
@@ -499,6 +655,21 @@ function validate(steps) {
         "Use only the actions that the tool lists.",
       );
     const { action: a, x, y, w, h } = s;
+    if (a === "annotate") {
+      let normalized;
+      try {
+        normalized = normalizeAnnotation(s);
+      } catch (err) {
+        if (err.message === "Invalid position")
+          throw new InvalidPosition("Invalid position");
+        throw new InvalidPlan(
+          err.message,
+          "For annotate give kind (box, arrow, ring, callout, or clear), coordinates from 0 to 1000, w and h for box, and text for callout.",
+        );
+      }
+      Object.assign(s, normalized);
+      continue;
+    }
     if (
       ["open", "type", "press", "label"].includes(a) &&
       (typeof s.text !== "string" || !s.text || s.text.length > 5000)

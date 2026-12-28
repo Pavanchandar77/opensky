@@ -138,9 +138,28 @@ const services = [
       },
     ],
   },
+  {
+    name: "Groq",
+    key: /^gsk_/,
+    keyPage: "groq",
+    models: [
+      {
+        connection: "groq",
+        id: "meta-llama/llama-4-scout-17b-16e-instruct",
+        name: "Llama 4 Scout",
+        detail: terra,
+      },
+      {
+        connection: "groq",
+        id: "meta-llama/llama-4-maverick-17b-128e-instruct",
+        name: "Llama 4 Maverick",
+        detail: "Larger Llama 4 vision model on Groq.",
+      },
+    ],
+  },
 ];
 // Services whose whole catalogue can be browsed one level down.
-const browsable = ["openrouter", "vercel", "deepseek", "trustedrouter"];
+const browsable = ["openrouter", "vercel", "deepseek", "trustedrouter", "groq"];
 const chatModels = [
   {
     id: "gpt-6.1-terra",

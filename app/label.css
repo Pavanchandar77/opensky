@@ -159,3 +159,79 @@
     transition: none;
   }
 }
+.mark.leaving {
+  opacity: 0;
+  transition: opacity var(--motion-quick) var(--ease-out);
+}
+.annotation-box {
+  border-color: var(--mark-color, var(--color-accent));
+}
+.annotation-box span,
+.annotation-ring span,
+.annotation-arrow span,
+.annotation-callout span {
+  background: var(--mark-color, var(--color-accent));
+  border-radius: var(--radius-pill);
+}
+.annotation-callout {
+  height: 0;
+  width: 0;
+}
+.annotation-ring {
+  pointer-events: none;
+}
+.ring-pulse,
+.ring-core {
+  border: 3px solid var(--mark-color, var(--color-accent));
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 2px var(--color-primary),
+    0 0 18px var(--color-glow);
+  box-sizing: border-box;
+  inset: 0;
+  position: absolute;
+}
+.ring-pulse {
+  animation: ring-ripple 1100ms var(--ease-out) infinite;
+}
+.ring-core {
+  inset: 22%;
+}
+.annotation-arrow {
+  pointer-events: none;
+}
+.annotation-arrow svg {
+  display: block;
+  filter: drop-shadow(0 0 2px var(--color-primary))
+    drop-shadow(0 2px 6px var(--color-shadow));
+  overflow: visible;
+}
+.annotation-arrow line {
+  stroke: var(--mark-color, var(--color-accent));
+  stroke-linecap: round;
+  stroke-width: 4;
+}
+.annotation-arrow path {
+  fill: var(--mark-color, var(--color-accent));
+  stroke: var(--color-primary);
+  stroke-linejoin: round;
+  stroke-width: 2;
+}
+@keyframes ring-ripple {
+  from {
+    opacity: 0.95;
+    transform: scale(0.65);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.45);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ring-pulse {
+    animation: none;
+  }
+  .mark.leaving {
+    transition: none;
+  }
+}

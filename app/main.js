@@ -66,6 +66,9 @@ const LocalVision = require("./local-vision");
 const MiniCPM = require("./minicpm");
 const { Vercel, CustomGateway, gatewayModels } = require("./vercel");
 const { DeepSeek, deepseekModels } = require("./deepseek");
+const { Groq, groqModels } = require("./groq");
+const { createSafetyGate } = require("./safety-gate");
+const { normalizeAnnotation } = require("./annotations");
 const {
   ready,
   whisperReady,
@@ -378,8 +381,20 @@ function problem(message) {
     if (!answered || answered.why === "stop") return;
     return end("notice", unanswered(answered.why, answered.effect, tr));
   }
-  if (original === "Paused · You took control")
-    return end("paused", tr("Paused. You took over."));
+  if (
+    original === "Paused · You took control" ||
+    original === "Paused — you took over the mouse"
+  )
+    return end(
+      "paused",
+      tr(
+        original === "Paused — you took over the mouse"
+          ? "Paused — you took over the mouse"
+          : "Paused. You took over.",
+      ),
+    );
+  if (original === "Killed · Double-Esc kill switch")
+    return end("note", tr("Killed · Double-Esc kill switch"));
   if (original === needsFocus && multiple())
     return end(
       "notice",
@@ -1269,6 +1284,8 @@ handle("models", async () => {
     vercel: gatewayModels,
     deepseek: async () =>
       deepseekModels(readKey("deepseek", config, safeStorage, providerEnv)),
+    groq: async () =>
+      groqModels(readKey("groq", config, safeStorage, providerEnv)),
     chatgpt: () => account(false),
     ollama: async () =>
       (await discover("ollama", fetch, false)).models.map((id) => ({ id })),
@@ -1775,29 +1792,47 @@ async function release() {
   });
   return { forced, window };
 }
+async function safeCursor() {
+  try {
+    return await cursor();
+  } catch {
+    return null;
+  }
+}
+const safetyGate = createSafetyGate({
+  getCursor: safeCursor,
+  onKill: () => {
+    clearTimeout(escapeTimer);
+    clearOverlay();
+    stop();
+    if (bar && !bar.isDestroyed()) hideBar();
+  },
+  onMousePause: (reason) => {
+    if (live) live.interrupt();
+    else cancel();
+    finish(tr(reason), "paused");
+  },
+});
 function watchEscape() {
   if (!globalShortcut.isRegistered("Escape"))
     globalShortcut.register("Escape", () => {
-      const now = Date.now();
-      if (now - escapeTime < 1000) {
-        stop();
-        hideBar();
-      } else {
-        stop();
-        watchEscape();
-        clearTimeout(escapeTimer);
-        escapeTimer = setTimeout(() => {
-          if (!busy && !voice && !numbers.active)
-            globalShortcut.unregister("Escape");
-        }, 1050);
-        end("note", tr("Stopped. Press Esc again to hide."));
-      }
-      escapeTime = now;
+      const { killed } = safetyGate.pressEscape();
+      if (killed) return;
+      stop();
+      watchEscape();
+      clearTimeout(escapeTimer);
+      escapeTimer = setTimeout(() => {
+        if (!busy && !voice && !numbers.active)
+          globalShortcut.unregister("Escape");
+      }, 1050);
+      end("note", tr("Stopped. Press Esc again to hide."));
     });
 }
 function clearOverlay() {
   clearTimeout(clearMarks);
   clearTimeout(pointerTimer);
+  persistentMarks = false;
+  clearMarksAt = 0;
   if (overlay && !overlay.isDestroyed()) {
     overlay.hide();
     if (pointing) overlay.setContentProtection(false);
@@ -1975,6 +2010,7 @@ function cancel({ keepWarm = true } = {}) {
   if (!numbers.active) clearOverlay();
 }
 function stop(message = "") {
+  safetyGate.stopExecution();
   const blocked = message && guard.blocked && guard.reason;
   windowOnly.clear();
   candidate = undefined;
@@ -2328,8 +2364,38 @@ function coverScreen() {
   // Between displays with another scale, Windows sizes a window for the old one.
   if (windows && multiple()) overlay.setBounds(bounds);
 }
+let persistentMarks = false,
+  clearMarksAt = 0;
 function mark(s, center) {
   if (!overlay || overlay.isDestroyed()) return;
+  if (s.action === "annotate") {
+    const normalized = normalizeAnnotation(s);
+    if (normalized.kind === "clear") {
+      clearOverlay();
+      return;
+    }
+    redraw?.leave();
+    coverScreen();
+    overlay.showInactive();
+    const payload = { action: "annotate", ...normalized };
+    if (windows && normalized.x != null) {
+      const bounds = monitorPixels(shared());
+      sendMark(payload, center ?? gridPoint(bounds, normalized), bounds);
+    } else sendMark(payload);
+    clearTimeout(pointerTimer);
+    if (normalized.durationMs === 0) {
+      persistentMarks = true;
+      clearTimeout(clearMarks);
+    } else if (!persistentMarks) {
+      const until = Date.now() + normalized.durationMs + 250;
+      if (until > clearMarksAt) {
+        clearMarksAt = until;
+        clearTimeout(clearMarks);
+        clearMarks = setTimeout(clearOverlay, normalized.durationMs + 250);
+      }
+    }
+    return;
+  }
   redraw?.leave();
   coverScreen();
   overlay.showInactive();
@@ -2339,7 +2405,10 @@ function mark(s, center) {
   } else sendMark(s);
   clearTimeout(clearMarks);
   clearTimeout(pointerTimer);
-  if (s.action !== "numbers") clearMarks = setTimeout(clearOverlay, 7000);
+  if (s.action !== "numbers" && !persistentMarks) {
+    clearMarksAt = Date.now() + 7000;
+    clearMarks = setTimeout(clearOverlay, 7000);
+  }
 }
 // Opensky's own pointer glides to where it's about to act. It's kept out of
 // screenshots, or the check that nothing changed there would see it.
@@ -2362,9 +2431,45 @@ async function showPointer({ x, y }, point, bounds) {
   sendMark({ action: "pointer", x, y, slow }, windows && point, bounds);
   await delay(slow ? 720 : 220);
 }
-function tapPointer() {
+function showClickRing(step) {
+  if (!overlay || overlay.isDestroyed() || step?.x == null || step?.y == null)
+    return;
+  redraw?.leave();
+  clearTimeout(pointerTimer);
+  clearTimeout(clearMarks);
+  coverScreen();
+  if (!pointing && overlay.isVisible()) unseen?.leave();
+  pointing = true;
+  overlay.setContentProtection(true);
+  unseen?.show();
+  overlay.showInactive();
+  sendMark({
+    action: "annotate",
+    kind: "ring",
+    x: step.x,
+    y: step.y,
+    radius: 20,
+    durationMs: 1100,
+  });
+}
+function tapPointer(step) {
   if (!pointing) return;
   unseen?.show();
+  if (step && step.x != null && step.y != null) {
+    const payload = {
+      action: "tap",
+      x: step.x,
+      y: step.y,
+      durationMs: 1100,
+    };
+    if (windows) {
+      const bounds = monitorPixels(shared());
+      sendMark(payload, gridPoint(bounds, step), bounds);
+    } else {
+      overlay.webContents.send("mark", payload);
+    }
+    return;
+  }
   overlay.webContents.send("mark", { action: "tap" });
 }
 // It stays between steps and leaves soon after the work ends.
@@ -2502,7 +2607,11 @@ function countInput() {
 }
 async function act(steps, localOnly = false, checkCapture) {
   validate(steps);
-  if (!steps.every((s) => ["label", "line", "box", "wait"].includes(s.action)))
+  if (
+    !steps.every((s) =>
+      ["label", "line", "box", "annotate", "wait"].includes(s.action),
+    )
+  )
     acted = true;
   const current = lesson;
   if (!current || current.editor)
@@ -2633,6 +2742,7 @@ async function soundsClear(signal) {
   }
 }
 async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
+  safetyGate.assertAllowed();
   checkCapture?.();
   if (windowOnly.active) scopedBatch(steps);
   if (typedDuringVoice()) guard.concurrent = true;
@@ -2640,592 +2750,658 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
   if (!localOnly) shortcuts.reset();
   const token = epoch;
   const { signal } = guard;
-  if (voiceHandoff) {
-    const ready = await voiceHandoff;
-    signal.throwIfAborted();
-    if (!ready) throw Error("Paused · You took control");
-  }
-  const usePixels =
-    windows &&
-    (!!resolveStep ||
-      steps.some(
-        ({ action }) =>
-          action.includes("click") || action === "move" || action === "scroll",
-      ));
-  let inputDisplay = usePixels && shared();
-  const area = () =>
-    inputDisplay ? monitorPixels(inputDisplay) : shared().bounds;
-  let bounds = compositor ? await driver.monitor() : area();
-  const position = inputDisplay ? pointer.cursor : cursor;
-  const checkDisplay = () => {
-    if (!inputDisplay) return;
-    const current = shared();
-    const now = monitorPixels(current);
-    if (
-      current.id !== inputDisplay.id ||
-      current.scaleFactor !== inputDisplay.scaleFactor ||
-      current.rotation !== inputDisplay.rotation ||
-      ["x", "y", "width", "height"].some((k) => bounds[k] !== now[k])
-    )
-      throw Error("Display changed. Ask again.");
-  };
-  const split = multiple();
-  // “Click” and “scroll down” are about what's under the pointer. No keys are
-  // sent, so it doesn't matter which screen the keyboard is on.
-  const pointed =
-    split && localOnly && workScreen.automatic && atPointer(steps);
-  const checkPoint = (point) => {
-    if (!contains(bounds, point)) throw Error(needsFocus);
-  };
-  let background = false,
-    physical = false,
-    away = false,
-    // On Linux, the shared pointer is Opensky's until this step is done.
-    steering = false;
-  let atApp,
-    typedIn,
-    returned,
-    last = await position(),
-    result = "";
-  const check = async (reviewed = false) => {
-    checkCapture?.();
-    if (token !== epoch) throw Error("Cancelled");
-    // The question just closed. Its app may not have the keyboard back yet.
-    if (reviewed && process.platform === "win32") await inFront(() => check());
-    if (windowOnly.active) await windowOnly.verify();
-    if (split && physical && !pointed && (await guard.otherScreen()) !== away)
-      throw Error(needsFocus);
-    // Read the pointer after any pending release, then verify which window
-    // owns the keyboard. Both compositor lookups can take time.
-    const attempt = visibility?.handoff;
-    if (attempt) {
-      await attempt.promise;
+  if (config.mouseOverride !== false)
+    safetyGate.startExecution(await safeCursor());
+  try {
+    if (voiceHandoff) {
+      const ready = await voiceHandoff;
       signal.throwIfAborted();
+      if (!ready) throw Error("Paused · You took control");
     }
-    const current = await position();
-    checkDisplay();
-    if (attempt !== visibility?.handoff)
-      throw Error("Paused · You took control");
-    if (attempt || returned) {
-      const ready = await visibility.returned(signal, returned);
-      signal.throwIfAborted();
-      if (!ready) {
-        if (attempt && attempt === visibility.handoff) visibility.cancelFocus();
-        throw Error("Paused · You took control");
-      }
-      if (ready !== true) returned = ready;
-    }
-    if (!ownPointer && (reviewed || !steering)) last = current;
-    if (!ownPointer && !steering) sawPointer(current);
-    checkCapture?.();
-    if (token !== epoch) throw Error("Cancelled");
-    if (
-      (steering && tookMouse(last, current)) ||
-      bar.isFocused() ||
-      (driver.typing() && !background && (physical || !guard.concurrent))
-    )
-      throw Error("Paused · You took control");
-    return current;
-  };
-  // The work went on to another screen. An AI hasn't seen it yet, so it looks
-  // before the next step. A workflow finds its next button there by itself.
-  const relocated = (index) => {
-    if (inputDisplay) inputDisplay = shared();
-    bounds = area();
-    if (!checkCapture) return false;
-    result =
-      "The window is on another display now, and the next image shows that display." +
-      (index + 1 < steps.length ? " Remaining actions were skipped." : "");
-    return true;
-  };
-  for (const [index, step] of steps.entries()) {
-    Object.assign(progress, { index, result });
-    await soundsClear(signal);
-    away = background = physical = false;
-    if (steering) watchPointer(last);
-    steering = false;
-    let s = step;
-    if (resolveStep) {
-      await check();
-      s = await resolveStep(step, check);
-      await check();
-      if (!s) continue;
-      validate([s]);
-      if (windowOnly.active) scopedBatch([s]);
-    }
-    const a = s.action;
-    if (token !== epoch) throw Error("Cancelled");
-    const pointerInput = a.includes("click") || a === "scroll";
-    physical = pointerInput || ["press", "type", "move", "open"].includes(a);
-    if (voice && ownPointer && driver.typing()) guard.concurrent = true;
-    // Without a place, it means where the person is pointing.
-    if (!ownPointer && pointerInput && s.x == null) {
-      await pointerRests(check);
-      steering = true;
-    }
-    if (split && physical) {
-      // Without it, a Mac can't say which window has the keyboard either.
-      if (mac && a !== "open" && !trusted()) throw Error(needsAccess);
-      away = !pointed && (await screenForInput(signal));
-      signal.throwIfAborted();
-      // On Linux there's only one pointer, and no way to press a button in a
-      // window behind the one in use.
-      if (away == null || (away && linux)) throw Error(needsFocus);
-      if (pointerInput && s.x == null) {
-        // The AI can ask to scroll while the pointer rests on another screen.
-        const middle =
-          !localOnly && a === "scroll" && !contains(bounds, last)
-            ? await windowMiddle(bounds)
-            : null;
-        if (middle) s = { ...s, ...middle };
-        else checkPoint(last);
-      }
-    }
-    if (physical && (away || guard.concurrent || guard.backgroundWindow)) {
-      if (windowOnly.active || localOnly || a !== "click" || s.x == null)
-        throw Error(needsFocus);
-      background = true;
-    }
-    if (
-      (driver.hypr && a === "open") ||
-      !["label", "line", "box", "open", "record"].includes(a)
-    )
-      await check();
-    status(doing(s));
-    // Approval may move the pointer. Preserve the original destination for
-    // model clicks that omitted a position. Explicit built-in commands keep
-    // their existing behavior, including the local scroll shortcut.
-    if (!localOnly && a.includes("click") && s.x == null) {
-      const x = ((last.x - bounds.x) * 1000) / bounds.width,
-        y = ((last.y - bounds.y) * 1000) / bounds.height;
-      if (!(x >= 0 && y >= 0 && x < 1000 && y < 1000))
-        throw Error("Pointer outside the shared display.");
-      s = { ...s, x, y };
+    const usePixels =
+      windows &&
+      (!!resolveStep ||
+        steps.some(
+          ({ action }) =>
+            action.includes("click") ||
+            action === "move" ||
+            action === "scroll",
+        ));
+    let inputDisplay = usePixels && shared();
+    const area = () =>
+      inputDisplay ? monitorPixels(inputDisplay) : shared().bounds;
+    let bounds = compositor ? await driver.monitor() : area();
+    const position = inputDisplay ? pointer.cursor : cursor;
+    const checkDisplay = () => {
+      if (!inputDisplay) return;
+      const current = shared();
+      const now = monitorPixels(current);
+      if (
+        current.id !== inputDisplay.id ||
+        current.scaleFactor !== inputDisplay.scaleFactor ||
+        current.rotation !== inputDisplay.rotation ||
+        ["x", "y", "width", "height"].some((k) => bounds[k] !== now[k])
+      )
+        throw Error("Display changed. Ask again.");
+    };
+    const split = multiple();
+    // “Click” and “scroll down” are about what's under the pointer. No keys are
+    // sent, so it doesn't matter which screen the keyboard is on.
+    const pointed =
+      split && localOnly && workScreen.automatic && atPointer(steps);
+    const checkPoint = (point) => {
+      if (!contains(bounds, point)) throw Error(needsFocus);
+    };
+    let background = false,
+      physical = false,
+      away = false,
+      // On Linux, the shared pointer is Opensky's until this step is done.
       steering = false;
-    }
-    // Bind each key step before review. An earlier click may legitimately
-    // select a window, but approval must never transfer to another one.
-    const target =
-      a === "type" || a === "press"
-        ? await keyboardTarget(signal, check)
-        : null;
-    // An AI's text there would open Windows Search.
-    if (!localOnly && a === "type" && driver.passing?.(target))
-      throw Error(needsFocus);
-    // A redraw or wait after typing must not hand the next key to a new
-    // X11 window. A click, launch or key can intentionally change focus.
-    if (typedIn && target && target !== typedIn)
-      throw Error("Paused · The target changed. Ask again.");
-    if (a.includes("click") || a === "open" || a === "press") typedIn = null;
-    // A wait or a workflow lookup can separate the launch from the first
-    // input. Check the app again once that input has its own target.
-    if (physical && atApp) {
-      if (!atApp()) throw Error("Paused · The target changed. Ask again.");
-      atApp = null;
-    }
-    const checkKeys = async () => {
-      const changed = "Paused · The target changed. Ask again.";
-      if (
-        target &&
-        process.platform !== "win32" &&
-        (await keyboardTarget(signal, check, target)) !== target
-      )
-        throw Error(changed);
-      await stays?.();
-      // A focus lookup can itself await a helper. Check takeover again.
-      await check();
-      // The window can be away for a moment. A click meanwhile still counts.
-      const both = async () => {
-        await check();
-        await stays?.();
-      };
-      if (
-        process.platform === "win32" &&
-        (await inFront(both, target)) !== target
-      )
-        throw Error(changed);
-      await stays?.();
+    let atApp,
+      typedIn,
+      returned,
+      last = await position(),
+      result = "";
+    const check = async (reviewed = false) => {
+      safetyGate.assertAllowed();
       checkCapture?.();
-    };
-    // It arrives while the target is checked, and before any question.
-    const p =
-      s.x != null && (a === "move" || pointerInput) && gridPoint(bounds, s);
-    const shown = ownPointer && p ? showPointer(s, p, bounds) : null;
-    const before = localOnly
-      ? {}
-      : await guard.before(s, check, {
-          requireReview: !!resolveStep,
-          background,
-        });
-    if (token !== epoch) throw Error("Cancelled");
-    if (windowOnly.active && a === "click" && !before.pressed)
-      throw Error(unsupported);
-    if (background && !before.pressed) throw Error(needsFocus);
-    let arrived = false,
-      still;
-    // What the person does from here on isn't part of this step. `own` is what
-    // Opensky is about to add to the counts. A Mac counts its shortcuts too.
-    let hand;
-    const starts = (own = {}) => {
-      hand = {
-        ...guard.hands(),
-        scroll:
-          a === "scroll"
-            ? {
-                x: s.x ?? ((last.x - bounds.x) * 1000) / bounds.width,
-                y: s.y ?? ((last.y - bounds.y) * 1000) / bounds.height,
-                // The person's own, which can be in the pictures too.
-                mouse: ownPointer
-                  ? () => {
-                      const at = pointer.cursor();
-                      return {
-                        x: ((at.x - bounds.x) * 1000) / bounds.width,
-                        y: ((at.y - bounds.y) * 1000) / bounds.height,
-                      };
-                    }
-                  : undefined,
-              }
-            : null,
-        own,
-        window: frontNow(),
-        there: a === "open" && alreadyThere(s.text),
-        // The next keys, if any. They must not go where the person just clicked.
-        keys: steps
-          .slice(index + 1)
-          .find(({ action }) => action === "type" || action === "press"),
-      };
-    };
-    const clicking = async (place) => {
-      if (before.confirm) await before.confirm(place);
-      signal.throwIfAborted();
-      checkCapture?.();
-      const double = a === "double_click" ? 2 : 1;
-      // Windows tells that a button went down, not how often.
-      starts({ clicks: mac ? double : 1 });
-      await driver.click(place, a === "right_click" ? "right" : "left", double);
-      hand.at = performance.now();
-      // Look once, so the next press counts by itself.
-      driver.clicks?.();
-    };
-    starts({ strokes: mac && a === "press" ? 1 : 0 });
-    const stays = !localOnly && target ? guard.stays() : null;
-    const verify = async () => {
-      if (localOnly) return;
       if (token !== epoch) throw Error("Cancelled");
-      if (a === "move") return guard.hover(s, before);
-      const feedback = await guard.after(s, steps[index + 1], {
-        arrived,
-        handed: !!before.pressed,
-        settle: true,
-        hand,
-        target: before.target,
-        // Another window can get the keyboard while the page still moves. So it
-        // can between a click and the text for it.
-        checkTakeover:
-          !ownPointer &&
-          (a === "scroll" || (a.includes("click") && hand.keys && still))
-            ? check
-            : null,
-        still,
-      });
-      if (feedback) result = [result, feedback].filter(Boolean).join(" ");
+      // The question just closed. Its app may not have the keyboard back yet.
+      if (reviewed && process.platform === "win32")
+        await inFront(() => check());
+      if (windowOnly.active) await windowOnly.verify();
+      if (split && physical && !pointed && (await guard.otherScreen()) !== away)
+        throw Error(needsFocus);
+      // Read the pointer after any pending release, then verify which window
+      // owns the keyboard. Both compositor lookups can take time.
+      const attempt = visibility?.handoff;
+      if (attempt) {
+        await attempt.promise;
+        signal.throwIfAborted();
+      }
+      const current = await position();
+      safetyGate.assertAllowed();
+      checkDisplay();
+      if (attempt !== visibility?.handoff)
+        throw Error("Paused · You took control");
+      if (attempt || returned) {
+        const ready = await visibility.returned(signal, returned);
+        signal.throwIfAborted();
+        if (!ready) {
+          if (attempt && attempt === visibility.handoff)
+            visibility.cancelFocus();
+          throw Error("Paused · You took control");
+        }
+        if (ready !== true) returned = ready;
+      }
+      if (!ownPointer && (reviewed || !steering)) last = current;
+      if (!ownPointer && !steering) sawPointer(current);
+      checkCapture?.();
+      if (token !== epoch) throw Error("Cancelled");
+      if (
+        (steering && tookMouse(last, current)) ||
+        bar.isFocused() ||
+        (driver.typing() && !background && (physical || !guard.concurrent))
+      )
+        throw Error("Paused · You took control");
+      return current;
     };
-    if (before.pressed) {
-      returned = null;
-      Object.assign(hand, before.hands);
-      tapPointer();
-      await delay(55);
-      await verify();
-      if (guard.unverified) break;
-      continue;
-    }
-    if (["label", "box", "line"].includes(a)) {
-      mark(s);
-      continue;
-    }
-    if (a === "copy_region") {
-      if (visibility.park()) await delay(55);
-      await check();
-      const data = await media("crop", s);
-      await check();
-      const prefix = "data:image/png;base64,";
-      if (!data.startsWith(prefix)) throw Error("Expected a PNG screenshot");
-      const image = new Blob(
-        [Buffer.from(data.slice(prefix.length), "base64")],
-        {
-          type: "image/png",
-        },
-      );
-      await clipboard.write([new ClipboardItem({ "image/png": image })]);
-      result = localOnly ? tr("Screenshot copied") : "Screenshot copied";
-      continue;
-    }
-    if (a === "record") {
-      ui("record", s.seconds);
-      const data = await media("record", s.seconds);
-      if (token !== epoch) return;
-      const file = path.join(
-        app.getPath("videos"),
-        "Opensky-" + Date.now() + ".webm",
-      );
-      await fs.promises.writeFile(file, Buffer.from(data));
-      result = localOnly
-        ? tr(mac ? "Saved to Movies" : "Saved to Videos")
-        : "Saved " + path.basename(file);
-      continue;
-    }
-    if (a === "open") {
-      if (!localOnly) await check();
-      signal.throwIfAborted();
-      if (localOnly) {
-        await openLocal(s.text, signal);
+    // The work went on to another screen. An AI hasn't seen it yet, so it looks
+    // before the next step. A workflow finds its next button there by itself.
+    const relocated = (index) => {
+      if (inputDisplay) inputDisplay = shared();
+      bounds = area();
+      if (!checkCapture) return false;
+      result =
+        "The window is on another display now, and the next image shows that display." +
+        (index + 1 < steps.length ? " Remaining actions were skipped." : "");
+      return true;
+    };
+    for (const [index, step] of steps.entries()) {
+      safetyGate.assertAllowed();
+      Object.assign(progress, { index, result });
+      await soundsClear(signal);
+      away = background = physical = false;
+      if (steering) watchPointer(last);
+      steering = false;
+      let s = step;
+      if (resolveStep) {
+        await check();
+        s = await resolveStep(step, check);
+        await check();
+        if (!s) continue;
+        validate([s]);
+        if (windowOnly.active) scopedBatch([s]);
+      }
+      const a = s.action;
+      if (token !== epoch) throw Error("Cancelled");
+      const pointerInput = a.includes("click") || a === "scroll";
+      physical = pointerInput || ["press", "type", "move", "open"].includes(a);
+      if (voice && ownPointer && driver.typing()) guard.concurrent = true;
+      // Without a place, it means where the person is pointing.
+      if (!ownPointer && pointerInput && s.x == null) {
+        await pointerRests(check);
+        steering = true;
+      }
+      if (split && physical) {
+        // Without it, a Mac can't say which window has the keyboard either.
+        if (mac && a !== "open" && !trusted()) throw Error(needsAccess);
+        away = !pointed && (await screenForInput(signal));
+        signal.throwIfAborted();
+        // On Linux there's only one pointer, and no way to press a button in a
+        // window behind the one in use.
+        if (away == null || (away && linux)) throw Error(needsFocus);
+        if (pointerInput && s.x == null) {
+          // The AI can ask to scroll while the pointer rests on another screen.
+          const middle =
+            !localOnly && a === "scroll" && !contains(bounds, last)
+              ? await windowMiddle(bounds)
+              : null;
+          if (middle) s = { ...s, ...middle };
+          else checkPoint(last);
+        }
+      }
+      if (physical && (away || guard.concurrent || guard.backgroundWindow)) {
+        if (windowOnly.active || localOnly || a !== "click" || s.x == null)
+          throw Error(needsFocus);
+        background = true;
+      }
+      if (
+        (driver.hypr && a === "open") ||
+        !["label", "line", "box", "annotate", "open", "record"].includes(a)
+      )
+        await check();
+      status(doing(s));
+      // Approval may move the pointer. Preserve the original destination for
+      // model clicks that omitted a position. Explicit built-in commands keep
+      // their existing behavior, including the local scroll shortcut.
+      if (!localOnly && a.includes("click") && s.x == null) {
+        const x = ((last.x - bounds.x) * 1000) / bounds.width,
+          y = ((last.y - bounds.y) * 1000) / bounds.height;
+        if (!(x >= 0 && y >= 0 && x < 1000 && y < 1000))
+          throw Error("Pointer outside the shared display.");
+        s = { ...s, x, y };
+        steering = false;
+      }
+      // Bind each key step before review. An earlier click may legitimately
+      // select a window, but approval must never transfer to another one.
+      const target =
+        a === "type" || a === "press"
+          ? await keyboardTarget(signal, check)
+          : null;
+      // An AI's text there would open Windows Search.
+      if (!localOnly && a === "type" && driver.passing?.(target))
+        throw Error(needsFocus);
+      // A redraw or wait after typing must not hand the next key to a new
+      // X11 window. A click, launch or key can intentionally change focus.
+      if (typedIn && target && target !== typedIn)
+        throw Error("Paused · The target changed. Ask again.");
+      if (a.includes("click") || a === "open" || a === "press") typedIn = null;
+      // A wait or a workflow lookup can separate the launch from the first
+      // input. Check the app again once that input has its own target.
+      if (physical && atApp) {
+        if (!atApp()) throw Error("Paused · The target changed. Ask again.");
+        atApp = null;
+      }
+      const checkKeys = async () => {
+        const changed = "Paused · The target changed. Ask again.";
+        if (
+          target &&
+          process.platform !== "win32" &&
+          (await keyboardTarget(signal, check, target)) !== target
+        )
+          throw Error(changed);
+        await stays?.();
+        // A focus lookup can itself await a helper. Check takeover again.
+        await check();
+        // The window can be away for a moment. A click meanwhile still counts.
+        const both = async () => {
+          await check();
+          await stays?.();
+        };
+        if (
+          process.platform === "win32" &&
+          (await inFront(both, target)) !== target
+        )
+          throw Error(changed);
+        await stays?.();
+        checkCapture?.();
+      };
+      // It arrives while the target is checked, and before any question.
+      const p =
+        s.x != null && (a === "move" || pointerInput) && gridPoint(bounds, s);
+      const shown = ownPointer && p ? showPointer(s, p, bounds) : null;
+      const before = localOnly
+        ? {}
+        : await guard.before(s, check, {
+            requireReview: !!resolveStep,
+            background,
+          });
+      if (token !== epoch) throw Error("Cancelled");
+      if (windowOnly.active && a === "click" && !before.pressed)
+        throw Error(unsupported);
+      if (background && !before.pressed) throw Error(needsFocus);
+      let arrived = false,
+        still;
+      // What the person does from here on isn't part of this step. `own` is what
+      // Opensky is about to add to the counts. A Mac counts its shortcuts too.
+      let hand;
+      const starts = (own = {}) => {
+        hand = {
+          ...guard.hands(),
+          scroll:
+            a === "scroll"
+              ? {
+                  x: s.x ?? ((last.x - bounds.x) * 1000) / bounds.width,
+                  y: s.y ?? ((last.y - bounds.y) * 1000) / bounds.height,
+                  // The person's own, which can be in the pictures too.
+                  mouse: ownPointer
+                    ? () => {
+                        const at = pointer.cursor();
+                        return {
+                          x: ((at.x - bounds.x) * 1000) / bounds.width,
+                          y: ((at.y - bounds.y) * 1000) / bounds.height,
+                        };
+                      }
+                    : undefined,
+                }
+              : null,
+          own,
+          window: frontNow(),
+          there: a === "open" && alreadyThere(s.text),
+          // The next keys, if any. They must not go where the person just clicked.
+          keys: steps
+            .slice(index + 1)
+            .find(({ action }) => action === "type" || action === "press"),
+        };
+      };
+      const clicking = async (place) => {
+        if (before.confirm) await before.confirm(place);
+        signal.throwIfAborted();
+        safetyGate.assertAllowed();
+        checkCapture?.();
+        const double = a === "double_click" ? 2 : 1;
+        // Windows tells that a button went down, not how often.
+        starts({ clicks: mac ? double : 1 });
+        const dip = windows ? screen.screenToDipPoint(place) : place;
+        safetyGate.recordSyntheticMove(dip);
+        await driver.click(
+          place,
+          a === "right_click" ? "right" : "left",
+          double,
+        );
+        safetyGate.recordSyntheticMove(dip);
+        hand.at = performance.now();
+        // Look once, so the next press counts by itself.
+        driver.clicks?.();
+      };
+      starts({ strokes: mac && a === "press" ? 1 : 0 });
+      const stays = !localOnly && target ? guard.stays() : null;
+      const verify = async () => {
+        if (localOnly) return;
+        if (token !== epoch) throw Error("Cancelled");
+        if (a === "move") return guard.hover(s, before);
+        const feedback = await guard.after(s, steps[index + 1], {
+          arrived,
+          handed: !!before.pressed,
+          settle: true,
+          hand,
+          target: before.target,
+          // Another window can get the keyboard while the page still moves. So it
+          // can between a click and the text for it.
+          checkTakeover:
+            !ownPointer &&
+            (a === "scroll" || (a.includes("click") && hand.keys && still))
+              ? check
+              : null,
+          still,
+        });
+        if (feedback) result = [result, feedback].filter(Boolean).join(" ");
+      };
+      if (before.pressed) {
         returned = null;
+        Object.assign(hand, before.hands);
+        tapPointer(s);
+        await delay(55);
+        await verify();
+        if (guard.unverified) break;
         continue;
       }
-      const expected = await openProgram(s.text);
-      returned = null;
-      if (expected) {
-        atApp = () => programInFront(expected);
-        hand.atApp = atApp;
+      if (["label", "box", "line", "annotate"].includes(a)) {
+        mark(s);
+        continue;
       }
-      await delay(220);
+      if (a === "copy_region") {
+        if (visibility.park()) await delay(55);
+        await check();
+        const data = await media("crop", s);
+        await check();
+        const prefix = "data:image/png;base64,";
+        if (!data.startsWith(prefix)) throw Error("Expected a PNG screenshot");
+        const image = new Blob(
+          [Buffer.from(data.slice(prefix.length), "base64")],
+          {
+            type: "image/png",
+          },
+        );
+        await clipboard.write([new ClipboardItem({ "image/png": image })]);
+        result = localOnly ? tr("Screenshot copied") : "Screenshot copied";
+        continue;
+      }
+      if (a === "record") {
+        ui("record", s.seconds);
+        const data = await media("record", s.seconds);
+        if (token !== epoch) return;
+        const file = path.join(
+          app.getPath("videos"),
+          "Opensky-" + Date.now() + ".webm",
+        );
+        await fs.promises.writeFile(file, Buffer.from(data));
+        result = localOnly
+          ? tr(mac ? "Saved to Movies" : "Saved to Videos")
+          : "Saved " + path.basename(file);
+        continue;
+      }
+      if (a === "open") {
+        if (!localOnly) await check();
+        signal.throwIfAborted();
+        if (localOnly) {
+          await openLocal(s.text, signal);
+          returned = null;
+          continue;
+        }
+        const expected = await openProgram(s.text);
+        returned = null;
+        if (expected) {
+          atApp = () => programInFront(expected);
+          hand.atApp = atApp;
+        }
+        await delay(220);
+        if (
+          split &&
+          workScreen.automatic &&
+          (await followedStep(a, { hand, atApp }))
+        ) {
+          if (relocated(index)) break;
+          continue;
+        }
+        await verify();
+        if (guard.unverified) break;
+        continue;
+      }
+      if (a === "wait") {
+        await delay(400);
+        if (windowOnly.active) await check();
+        continue;
+      }
+      if (mac && !trusted()) throw Error(needsAccess);
+      if (ownPointer && (a === "move" || pointerInput)) {
+        // Without a place, it means where the person is pointing.
+        const at = p || (await check());
+        if (p) last = p;
+        await shown;
+        await check();
+        if (
+          pointerInput &&
+          visibility.park(windows ? screen.screenToDipPoint(at) : at)
+        )
+          await delay(35);
+        if (a.includes("click") && !localOnly) {
+          await guard.recheck(before, s);
+          if (mac) {
+            // Nothing comes forward while they are dragging.
+            await pointer.free(before.verify ?? check);
+            if (await bringForward(at, { signal, delay }))
+              await guard.cameForward(before, s);
+          }
+        }
+        const send = (place) => {
+          safetyGate.assertAllowed();
+          checkCapture?.();
+          checkDisplay();
+          safetyGate.recordSyntheticMove(
+            windows ? screen.screenToDipPoint(place) : place,
+          );
+          if (a === "scroll") return driver.scroll(s.dy);
+          tapPointer(s);
+          return clicking(place);
+        };
+        if (p && pointerInput) {
+          safetyGate.recordSyntheticMove(await safeCursor());
+          safetyGate.beginSyntheticMove();
+          try {
+            await pointer.borrow(
+              at,
+              before.verify ?? check,
+              send,
+              windows && a === "scroll" ? wheelRest : undefined,
+            );
+          } finally {
+            safetyGate.endSyntheticMove(await safeCursor());
+          }
+          arrived = true;
+        } else {
+          await pointer.free(check);
+          // A command at the pointer can outlive a screen check or a drag.
+          // Check the click position and the pointer that receives the wheel.
+          if (split && pointerInput) {
+            checkPoint(at);
+            checkPoint(pointer.cursor());
+          }
+          // Hovering only works while the real pointer stays there.
+          if (pointerInput) await send(pointer.toScreen(at));
+          else {
+            safetyGate.assertAllowed();
+            const targetPlace = pointer.toScreen(at);
+            const targetDip = windows
+              ? screen.screenToDipPoint(targetPlace)
+              : targetPlace;
+            safetyGate.recordSyntheticMove(targetDip);
+            safetyGate.beginSyntheticMove();
+            try {
+              await driver.move(targetPlace);
+            } finally {
+              safetyGate.endSyntheticMove((await safeCursor()) ?? targetDip);
+            }
+          }
+        }
+      } else if (p) {
+        steering = false;
+        const start = await pointerRests(check);
+        steering = true;
+        const frames = config.slow ? 16 : 1;
+        const verifyClick = a.includes("click") && !localOnly;
+        if (pointerInput && visibility.park(p)) await delay(35);
+        for (let i = 1; i <= frames; i++) {
+          const next = {
+            x: Math.round(start.x + ((p.x - start.x) * i) / frames),
+            y: Math.round(start.y + ((p.y - start.y) * i) / frames),
+          };
+          // Finish a checked click in one move across the comparison area.
+          // An intermediate hover can otherwise light up the button before
+          // we compare it. Still catch replacements during the approach.
+          const landing =
+            verifyClick &&
+            (i === frames ||
+              (Math.abs(p.x - next.x) <= clickPatch.width / 2 &&
+                Math.abs(p.y - next.y) <= clickPatch.height / 2));
+          if (landing) await guard.recheck(before, s);
+          await check();
+          last = landing ? p : next;
+          const dest = compositor ? last : screen.dipToScreenPoint(last);
+          safetyGate.recordSyntheticMove(last);
+          safetyGate.beginSyntheticMove();
+          try {
+            await driver.move(dest);
+          } finally {
+            safetyGate.endSyntheticMove((await safeCursor()) ?? last);
+          }
+          if (landing) break;
+          if (frames > 1) await delay(12);
+        }
+        if (a.includes("click")) await delay(15);
+        if (a.includes("click")) await check();
+      }
+      if (!ownPointer && pointerInput) {
+        if (!p && visibility.park(last)) {
+          await delay(35);
+          await check();
+        }
+        if (a.includes("click")) {
+          if (!p && !localOnly) {
+            await guard.recheck(before, s);
+            await check();
+          }
+          if (s.x != null) showClickRing(s);
+          await clicking(last);
+          // Without a hand on the mouse meanwhile, that's where the click went.
+          // Then typing can follow into a box that was selected already.
+          const clicked = performance.now();
+          const there = await position();
+          parked = there;
+          arrived = !tookMouse(last, there);
+          still = async () => {
+            if (driver.x11 && (await unusedSince(clicked, signal))) return true;
+            const place = await position();
+            sawPointer(place);
+            if (mouseMoved >= clicked) return false;
+            // GNOME tells when somebody else presses a key, and that ends the
+            // request. Hyprland doesn't tell. On X11, only the mouse can have moved
+            // a little, or it was something else.
+            if (driver.gnome) return true;
+            return driver.x11 && samePlace(place, there) ? "used" : null;
+          };
+        }
+        if (a === "scroll") {
+          await check();
+          safetyGate.assertAllowed();
+          await driver.scroll(s.dy);
+        }
+        // It arrived. Where the mouse goes now makes no difference to it.
+        steering = false;
+        watchPointer(last);
+      }
+      if (a === "press") {
+        await checkKeys();
+        safetyGate.assertAllowed();
+        // Otherwise our global stop shortcut intercepts Escape before it
+        // reaches the active app (e.g. leaving a text box in Excalidraw).
+        const sendEscape =
+          s.text.trim().toLowerCase() === "escape" &&
+          globalShortcut.isRegistered("Escape");
+        if (sendEscape) globalShortcut.unregister("Escape");
+        try {
+          await driver.press(s.text, signal, target);
+          // A text expander or a keyboard remapper looks at each key first and
+          // passes it on a moment later. Until then, our shortcut would catch it
+          // and end this request.
+          if (sendEscape) await delay(150);
+        } finally {
+          if (sendEscape && token === epoch && (busy || voice)) watchEscape();
+        }
+      }
+      if (a === "type" && driver.gnome && !(await driver.typable(s.text)))
+        // Terminals paste from the selection, other apps from the clipboard.
+        await paste(s.text, {
+          places: [clipboard, clipboard.selection],
+          ClipboardItem,
+          signal,
+          beforeSend: async () => {
+            await delay(60);
+            await checkKeys();
+            safetyGate.assertAllowed();
+          },
+          send: async () => {
+            safetyGate.assertAllowed();
+            await driver.paste();
+            await delay(250);
+          },
+        });
+      else if (a === "type" && process.platform === "win32")
+        await typeWindowsText(
+          s.text,
+          driver,
+          async () => {
+            await check();
+            await stays?.();
+            checkCapture?.();
+          },
+          (ms) => {
+            if (!localOnly && token === epoch) live?.typingPause?.(ms);
+            return delay(ms);
+          },
+          target,
+        );
+      else if (a === "type" && linux && driver.keyboardTarget) {
+        // These desktops deliver each key to the current window. Never
+        // queue the rest of the text while a focus change could redirect it.
+        const gap = 12;
+        await checkKeys();
+        await typeLiterally(driver, delay, async () => {
+          await driver.letters?.(s.text);
+          for (const character of s.text) {
+            const start = performance.now();
+            await checkKeys();
+            safetyGate.assertAllowed();
+            signal.throwIfAborted();
+            await driver.type(character, signal, target, check);
+            if (!localOnly && token === epoch)
+              live?.typingPause?.(performance.now() - start + gap);
+            await delay(gap);
+          }
+        });
+        // A switch during the last key must stop even a single-character step.
+        await checkKeys();
+        typedIn = target;
+      } else if (a === "type") {
+        for (const chunk of windowOnly.active
+          ? scopedText(s.text, mac)
+          : mac
+            ? macText(s.text)
+            : driver.gnome
+              ? s.text.match(/.{1,60}/gsu)
+              : [s.text]) {
+          await checkKeys();
+          safetyGate.assertAllowed();
+          await driver.type(chunk, signal);
+          await delay(mac ? macRest(chunk) : 12);
+        }
+      }
+      // A click or key can change focus. A wait, a move or a mark can't
+      // authorize a different window to receive the next step.
+      if (a.includes("click") || a === "press") returned = null;
+      if (a === "type") {
+        guard.wrote(s.text);
+        // On X11, Opensky's own keys count as use too.
+        hand.at = performance.now();
+      }
+      if (!localOnly) await delay(config.slow ? 250 : 55);
+      // Outcome verification only inspects screenshots after the step finished.
+      safetyGate.stopExecution();
+      await verify();
+      if (
+        config.mouseOverride !== false &&
+        !safetyGate.isBlocked() &&
+        index + 1 < steps.length
+      )
+        safetyGate.startExecution(await safeCursor());
       if (
         split &&
         workScreen.automatic &&
-        (await followedStep(a, { hand, atApp }))
-      ) {
-        if (relocated(index)) break;
-        continue;
-      }
-      await verify();
-      if (guard.unverified) break;
-      continue;
-    }
-    if (a === "wait") {
-      await delay(400);
-      if (windowOnly.active) await check();
-      continue;
-    }
-    if (mac && !trusted()) throw Error(needsAccess);
-    if (ownPointer && (a === "move" || pointerInput)) {
-      // Without a place, it means where the person is pointing.
-      const at = p || (await check());
-      if (p) last = p;
-      await shown;
-      await check();
-      if (
-        pointerInput &&
-        visibility.park(windows ? screen.screenToDipPoint(at) : at)
+        !localOnly &&
+        !background &&
+        !guard.concurrent &&
+        (a.includes("click") || a === "press") &&
+        (await followedStep(a, { hand })) &&
+        relocated(index)
       )
-        await delay(35);
-      if (a.includes("click") && !localOnly) {
-        await guard.recheck(before, s);
-        if (mac) {
-          // Nothing comes forward while they are dragging.
-          await pointer.free(before.verify ?? check);
-          if (await bringForward(at, { signal, delay }))
-            await guard.cameForward(before, s);
-        }
-      }
-      const send = (place) => {
-        checkCapture?.();
-        checkDisplay();
-        if (a === "scroll") return driver.scroll(s.dy);
-        tapPointer();
-        return clicking(place);
-      };
-      if (p && pointerInput) {
-        await pointer.borrow(
-          at,
-          before.verify ?? check,
-          send,
-          windows && a === "scroll" ? wheelRest : undefined,
-        );
-        arrived = true;
-      } else {
-        await pointer.free(check);
-        // A command at the pointer can outlive a screen check or a drag.
-        // Check the click position and the pointer that receives the wheel.
-        if (split && pointerInput) {
-          checkPoint(at);
-          checkPoint(pointer.cursor());
-        }
-        // Hovering only works while the real pointer stays there.
-        if (pointerInput) await send(pointer.toScreen(at));
-        else await driver.move(pointer.toScreen(at));
-      }
-    } else if (p) {
-      steering = false;
-      const start = await pointerRests(check);
-      steering = true;
-      const frames = config.slow ? 16 : 1;
-      const verifyClick = a.includes("click") && !localOnly;
-      if (pointerInput && visibility.park(p)) await delay(35);
-      for (let i = 1; i <= frames; i++) {
-        const next = {
-          x: Math.round(start.x + ((p.x - start.x) * i) / frames),
-          y: Math.round(start.y + ((p.y - start.y) * i) / frames),
-        };
-        // Finish a checked click in one move across the comparison area.
-        // An intermediate hover can otherwise light up the button before
-        // we compare it. Still catch replacements during the approach.
-        const landing =
-          verifyClick &&
-          (i === frames ||
-            (Math.abs(p.x - next.x) <= clickPatch.width / 2 &&
-              Math.abs(p.y - next.y) <= clickPatch.height / 2));
-        if (landing) await guard.recheck(before, s);
-        await check();
-        last = landing ? p : next;
-        await driver.move(compositor ? last : screen.dipToScreenPoint(last));
-        if (landing) break;
-        if (frames > 1) await delay(12);
-      }
-      if (a.includes("click")) await delay(15);
-      if (a.includes("click")) await check();
+        break;
+      if (guard.unverified) break;
     }
-    if (!ownPointer && pointerInput) {
-      if (!p && visibility.park(last)) {
-        await delay(35);
-        await check();
-      }
-      if (a.includes("click")) {
-        if (!p && !localOnly) {
-          await guard.recheck(before, s);
-          await check();
-        }
-        await clicking(last);
-        // Without a hand on the mouse meanwhile, that's where the click went.
-        // Then typing can follow into a box that was selected already.
-        const clicked = performance.now();
-        const there = await position();
-        parked = there;
-        arrived = !tookMouse(last, there);
-        still = async () => {
-          if (driver.x11 && (await unusedSince(clicked, signal))) return true;
-          const place = await position();
-          sawPointer(place);
-          if (mouseMoved >= clicked) return false;
-          // GNOME tells when somebody else presses a key, and that ends the
-          // request. Hyprland doesn't tell. On X11, only the mouse can have moved
-          // a little, or it was something else.
-          if (driver.gnome) return true;
-          return driver.x11 && samePlace(place, there) ? "used" : null;
-        };
-      }
-      if (a === "scroll") {
-        await check();
-        await driver.scroll(s.dy);
-      }
-      // It arrived. Where the mouse goes now makes no difference to it.
-      steering = false;
-      watchPointer(last);
-    }
-    if (a === "press") {
-      await checkKeys();
-      // Otherwise our global stop shortcut intercepts Escape before it
-      // reaches the active app (e.g. leaving a text box in Excalidraw).
-      const sendEscape =
-        s.text.trim().toLowerCase() === "escape" &&
-        globalShortcut.isRegistered("Escape");
-      if (sendEscape) globalShortcut.unregister("Escape");
-      try {
-        await driver.press(s.text, signal, target);
-        // A text expander or a keyboard remapper looks at each key first and
-        // passes it on a moment later. Until then, our shortcut would catch it
-        // and end this request.
-        if (sendEscape) await delay(150);
-      } finally {
-        if (sendEscape && token === epoch && (busy || voice)) watchEscape();
-      }
-    }
-    if (a === "type" && driver.gnome && !(await driver.typable(s.text)))
-      // Terminals paste from the selection, other apps from the clipboard.
-      await paste(s.text, {
-        places: [clipboard, clipboard.selection],
-        ClipboardItem,
-        signal,
-        beforeSend: async () => {
-          await delay(60);
-          await checkKeys();
-        },
-        send: async () => {
-          await driver.paste();
-          await delay(250);
-        },
-      });
-    else if (a === "type" && process.platform === "win32")
-      await typeWindowsText(
-        s.text,
-        driver,
-        async () => {
-          await check();
-          await stays?.();
-          checkCapture?.();
-        },
-        (ms) => {
-          if (!localOnly && token === epoch) live?.typingPause?.(ms);
-          return delay(ms);
-        },
-        target,
-      );
-    else if (a === "type" && linux && driver.keyboardTarget) {
-      // These desktops deliver each key to the current window. Never
-      // queue the rest of the text while a focus change could redirect it.
-      const gap = 12;
-      await checkKeys();
-      await typeLiterally(driver, delay, async () => {
-        await driver.letters?.(s.text);
-        for (const character of s.text) {
-          const start = performance.now();
-          await checkKeys();
-          signal.throwIfAborted();
-          await driver.type(character, signal, target, check);
-          if (!localOnly && token === epoch)
-            live?.typingPause?.(performance.now() - start + gap);
-          await delay(gap);
-        }
-      });
-      // A switch during the last key must stop even a single-character step.
-      await checkKeys();
-      typedIn = target;
-    } else if (a === "type") {
-      for (const chunk of windowOnly.active
-        ? scopedText(s.text, mac)
-        : mac
-          ? macText(s.text)
-          : driver.gnome
-            ? s.text.match(/.{1,60}/gsu)
-            : [s.text]) {
-        await checkKeys();
-        await driver.type(chunk, signal);
-        await delay(mac ? macRest(chunk) : 12);
-      }
-    }
-    // A click or key can change focus. A wait, a move or a mark can't
-    // authorize a different window to receive the next step.
-    if (a.includes("click") || a === "press") returned = null;
-    if (a === "type") {
-      guard.wrote(s.text);
-      // On X11, Opensky's own keys count as use too.
-      hand.at = performance.now();
-    }
-    if (!localOnly) await delay(config.slow ? 250 : 55);
-    await verify();
-    if (
-      split &&
-      workScreen.automatic &&
-      !localOnly &&
-      !background &&
-      !guard.concurrent &&
-      (a.includes("click") || a === "press") &&
-      (await followedStep(a, { hand })) &&
-      relocated(index)
-    )
-      break;
-    if (guard.unverified) break;
+    return result;
+  } finally {
+    safetyGate.stopExecution();
   }
-  return result;
 }
 // The model ChatGPT picked when nobody chose one.
 let chosen = "";
@@ -3264,6 +3440,7 @@ function connect() {
     trustedrouter: TrustedRouter,
     vercel: Vercel,
     deepseek: DeepSeek,
+    groq: Groq,
     custom: CustomGateway,
   }[mode];
   let settled;
@@ -3543,6 +3720,7 @@ const links = {
     "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys&title=AI+Gateway+API+Keys",
   deepseek: "https://platform.deepseek.com/api_keys",
   trustedrouter: "https://trustedrouter.com/console/api-keys",
+  groq: "https://console.groq.com/keys",
   voiceGuide:
     "https://github.com/saadkamal/opensky/blob/main/docs/local.md#add-voice-with-whisper",
 };
@@ -3635,6 +3813,7 @@ async function startListening(requested, automatic) {
     throw Error("Voice stopped. Check your microphone and try again.");
   }
   if (requested !== epoch) return;
+  safetyGate.beginRun();
   request = undefined;
   driver.beginInput?.();
   guard.access.warm?.();
@@ -3726,7 +3905,12 @@ function runWorkflow(input, voice, failed) {
       // The bar can retain focus on Windows when no other window is open.
       // Pure labels use the same validated path as a direct overlay command.
       // Even one non-label step requires takeover checks from the start.
-      if (steps.every((step) => step.action === "label")) return act(steps);
+      if (
+        steps.every(
+          (step) => step.action === "label" || step.action === "annotate",
+        )
+      )
+        return act(steps);
       return runBatch(steps, false, resolveStep);
     },
   }).catch((error) => {
@@ -3739,15 +3923,24 @@ function runWorkflow(input, voice, failed) {
 async function waylandCommand(event, input) {
   if (!bar?.isFocused() || event.sender !== bar.webContents) return;
   const step = shortcuts.match(input, config.language);
-  if (!["scroll", "copy_region", "open", "label"].includes(step?.action))
+  if (
+    !["scroll", "copy_region", "open", "label", "annotate"].includes(
+      step?.action,
+    )
+  )
     return end("note", tr(localOnlyMessage));
+  safetyGate.beginRun();
   cancel();
   const token = epoch;
   busy = true;
   ui("busy", true);
   try {
     validate([step]);
-    if (step.action === "open" || step.action === "label") {
+    if (
+      step.action === "open" ||
+      step.action === "label" ||
+      step.action === "annotate"
+    ) {
       bar.hide();
       if (step.action === "open") await openLocal(step.text, guard.signal);
       else mark(step);
@@ -4129,6 +4322,7 @@ async function run(input, command) {
   }
   if (live) live.interrupt();
   else cancel();
+  safetyGate.beginRun();
   watchEscape();
   clearTimeout(idleTimer);
   const token = epoch;
@@ -4181,7 +4375,8 @@ async function run(input, command) {
       if (result.startsWith("Paused · ")) stop(result);
       else finish(tr(result), kind);
     } else if (step) {
-      if (!["label", "open", "record"].includes(step.action)) await delay(35);
+      if (!["label", "annotate", "open", "record"].includes(step.action))
+        await delay(35);
       if (token !== epoch) return;
       const result =
         step.action === "numbers"
@@ -4327,7 +4522,8 @@ else
       focusable: false,
       ...primary().bounds,
     });
-    overlay.setIgnoreMouseEvents(true);
+    overlay.setIgnoreMouseEvents(true, { forward: true });
+    overlay.setAlwaysOnTop(true, "screen-saver");
     if (windows)
       unseen = new Unseen({
         win: overlay,

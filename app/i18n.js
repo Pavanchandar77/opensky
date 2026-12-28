@@ -1103,6 +1103,15 @@ const korean = {
     "Vercel AI Gateway의 모델 목록을 가져올 수 없습니다.",
   "DeepSeek model list unavailable.":
     "DeepSeek의 모델 목록을 가져올 수 없습니다.",
+  "Groq model list unavailable.": "Groq의 모델 목록을 가져올 수 없습니다.",
+  "Groq transcription failed.": "Groq 음성 인식에 실패했습니다.",
+  "Invalid audio input.": "잘못된 오디오 입력입니다.",
+  "Choose Groq for this key.": "이 키를 사용하려면 Groq를 선택하세요.",
+  "Larger Llama 4 vision model on Groq.":
+    "Groq의 더 큰 Llama 4 비전 모델입니다.",
+  "Paused — you took over the mouse":
+    "일시 정지됨 — 마우스를 직접 조작하셨습니다",
+  "Killed · Double-Esc kill switch": "중지됨 · Esc 두 번 누르기 긴급 중지",
   "Response interrupted.": "응답이 중단되었습니다.",
   "Missing local transcript.": "음성 인식 결과를 받지 못했습니다.",
   "Codex request failed.":
@@ -2164,6 +2173,13 @@ const simplifiedChinese = {
   "Vercel AI Gateway model list unavailable.":
     "无法获取 Vercel AI Gateway 的模型列表。",
   "DeepSeek model list unavailable.": "无法获取 DeepSeek 的模型列表。",
+  "Groq model list unavailable.": "无法获取 Groq 的模型列表。",
+  "Groq transcription failed.": "Groq 语音识别失败。",
+  "Invalid audio input.": "无效的音频输入。",
+  "Choose Groq for this key.": "要使用此密钥，请选择 Groq。",
+  "Larger Llama 4 vision model on Groq.": "Groq 上更大的 Llama 4 视觉模型。",
+  "Paused — you took over the mouse": "已暂停 — 你接管了鼠标",
+  "Killed · Double-Esc kill switch": "已终止 · 双击 Esc 紧急开关",
   "Response interrupted.": "回复已中断。",
   "Missing local transcript.": "没有收到语音识别结果。",
   "Use an address that starts with https://. Without it, only servers on your own network are allowed.":
@@ -3227,6 +3243,13 @@ const traditionalChinese = {
   "Vercel AI Gateway model list unavailable.":
     "無法取得 Vercel AI Gateway 的模型清單。",
   "DeepSeek model list unavailable.": "無法取得 DeepSeek 的模型清單。",
+  "Groq model list unavailable.": "無法取得 Groq 的模型清單。",
+  "Groq transcription failed.": "Groq 語音辨識失敗。",
+  "Invalid audio input.": "無效的音訊輸入。",
+  "Choose Groq for this key.": "要使用此金鑰，請選擇 Groq。",
+  "Larger Llama 4 vision model on Groq.": "Groq 上更大的 Llama 4 視覺模型。",
+  "Paused — you took over the mouse": "已暫停 — 你接手了滑鼠",
+  "Killed · Double-Esc kill switch": "已終止 · 連按兩下 Esc 緊急開關",
   "Response interrupted.": "回覆已中斷。",
   "Missing local transcript.": "沒有收到語音辨識結果。",
   "Use an address that starts with https://. Without it, only servers on your own network are allowed.":

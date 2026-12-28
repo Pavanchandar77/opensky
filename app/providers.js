@@ -27,6 +27,7 @@ const names = {
   custom: "OpenAI-compatible API",
   openrouter: "OpenRouter",
   trustedrouter: "TrustedRouter",
+  groq: "Groq",
   routerlive: "OpenRouter",
   gemini: "Google",
 };
@@ -40,6 +41,7 @@ const slots = {
   custom: "customSecret",
   openrouter: "routerSecret",
   trustedrouter: "trustedRouterSecret",
+  groq: "groqSecret",
   routerlive: "routerSecret",
   gemini: "geminiSecret",
 };
@@ -52,6 +54,7 @@ const variables = {
   custom: "OPENSKY_CUSTOM_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
   trustedrouter: "TRUSTEDROUTER_API_KEY",
+  groq: "GROQ_API_KEY",
   routerlive: "OPENROUTER_API_KEY",
   gemini: "GEMINI_API_KEY",
 };
@@ -86,6 +89,7 @@ const defaults = {
   custom: "",
   openrouter: "openai/gpt-6.1-terra",
   trustedrouter: "anthropic/claude-haiku-5.5",
+  groq: "meta-llama/llama-4-scout-17b-16e-instruct",
   gemini: liveModels.gemini[0],
   routerlive: liveModels.routerlive[0],
   here: "qwen3-vl-2b",
@@ -104,6 +108,7 @@ function availableKey(config, env = process.env) {
     "vercel",
     "deepseek",
     "trustedrouter",
+    "groq",
   ].find((id) => env[variables[id]] || config[slots[id]]);
 }
 function modelSettings(config, env = process.env) {
@@ -234,6 +239,8 @@ function saveConfig(config, prefs, storage, env = process.env) {
     if (key) {
       // Someone who enters a key wants that one, whatever is set already.
       const replaces = activeVariable(id, next, env);
+      if (id !== "groq" && id !== "custom" && key.startsWith("gsk_"))
+        throw Error("Choose Groq for this key.");
       if (
         id !== "trustedrouter" &&
         id !== "custom" &&
@@ -242,15 +249,15 @@ function saveConfig(config, prefs, storage, env = process.env) {
         throw Error("Choose TrustedRouter for this key.");
       if (id !== "vercel" && id !== "custom" && /^vck[_-]/.test(key))
         throw Error("Choose Vercel AI Gateway for this key.");
-      if (id === "vercel" && /^(sk-|AIza|AQ\.|vcp_)/.test(key))
+      if (id === "vercel" && /^(sk-|AIza|AQ\.|vcp_|gsk_)/.test(key))
         throw Error("Use a Vercel AI Gateway API key.");
       if (
-        ["openai", "api", "deepseek", "trustedrouter"].includes(id) &&
+        ["openai", "api", "deepseek", "trustedrouter", "groq"].includes(id) &&
         key.startsWith("sk-or-")
       )
         throw Error("Choose OpenRouter for this key.");
       if (
-        ["deepseek", "trustedrouter"].includes(id) &&
+        ["deepseek", "trustedrouter", "groq"].includes(id) &&
         key.startsWith("sk-proj-")
       )
         throw Error("Choose OpenAI for this key.");
@@ -259,7 +266,7 @@ function saveConfig(config, prefs, storage, env = process.env) {
       if (["gemini", "google"].includes(id) && key.startsWith("sk-"))
         throw Error("Use a Gemini API key from Google AI Studio.");
       if (
-        ["openai", "api", "deepseek", "trustedrouter"].includes(id) &&
+        ["openai", "api", "deepseek", "trustedrouter", "groq"].includes(id) &&
         /^(AIza|AQ\.)/.test(key)
       )
         throw Error("Choose Google for this key.");
