@@ -37,6 +37,18 @@ function createSafetyGate(options = {}) {
       ? { x: point.x, y: point.y }
       : null;
 
+  const listeners = new Set();
+
+  function notify(event) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Safety listeners must not interrupt gate shutdown.
+      }
+    }
+  }
+
   function stopExecution() {
     executing = false;
     if (pollTimer) {
@@ -74,6 +86,7 @@ function createSafetyGate(options = {}) {
       stopExecution();
       abortWith(DOUBLE_ESC_KILL_REASON);
       onKill?.();
+      notify({ type: "kill", reason: DOUBLE_ESC_KILL_REASON });
       return { level: "hard", killed: true };
     }
     lastEscapeAt = now;
@@ -116,6 +129,7 @@ function createSafetyGate(options = {}) {
       stopExecution();
       abortWith(reason);
       onMousePause?.(reason);
+      notify({ type: "pause", reason });
       return true;
     }
     return false;
@@ -181,6 +195,11 @@ function createSafetyGate(options = {}) {
     assertAllowed,
     isBlocked,
     state,
+    subscribe(listener) {
+      if (typeof listener !== "function") return () => {};
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
 }
 

@@ -4,6 +4,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { validate } = require("./commands");
 const { normalizeAnnotation } = require("./annotations");
+const { createAgentHub, ANONYMOUS_AGENT_ID } = require("./agent-hub");
 
 const DEFAULT_BRIDGE_PORT = 38417;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -116,6 +117,17 @@ function isSafetyError(error, safetyGate) {
   return /^(?:Killed|Paused)\b/.test(error.message || "");
 }
 
+function resolveAgentId(req, body) {
+  const header = req.headers?.["x-opensky-agent"];
+  if (typeof header === "string" && header.trim()) {
+    return header.trim();
+  }
+  if (typeof body?.agentId === "string" && body.agentId.trim()) {
+    return body.agentId.trim();
+  }
+  return "";
+}
+
 /**
  * Create a loopback-only authenticated HTTP bridge for local MCP/CLI agents.
  */
@@ -126,6 +138,7 @@ function createBridge(options = {}) {
     tokenPath,
     env = process.env,
     safetyGate,
+    agentHub: providedHub,
     getHealth,
     getScreenshot,
     runTask,
@@ -133,6 +146,16 @@ function createBridge(options = {}) {
     onAnnotate,
     onStop,
   } = options;
+
+  const ownsHub = !providedHub;
+  const agentHub = providedHub ?? createAgentHub();
+  const unsubscribeGate = safetyGate?.subscribe?.(({ type, reason }) => {
+    if (type === "kill") {
+      agentHub.drain("Stopped");
+    } else if (type === "pause") {
+      agentHub.drain(reason || "Paused — you took over");
+    }
+  });
 
   const port =
     configuredPort ??
@@ -168,13 +191,19 @@ function createBridge(options = {}) {
       return sendJson(res, 401, { ok: false, error: "Unauthorized" });
     }
 
-    const pathname = (req.url || "/").split("?")[0];
+    const rawUrl = req.url || "/";
+    const [pathname, queryString = ""] = rawUrl.split("?");
     const method = (req.method || "GET").toUpperCase();
+    const headerAgentId = resolveAgentId(req);
+    if (headerAgentId) {
+      agentHub.heartbeat(headerAgentId);
+    }
 
     try {
       if (method === "GET" && pathname === "/v1/health") {
         const gate = safetyGate?.state?.() ?? {};
         const info = (await getHealth?.()) ?? {};
+        const hubStatus = agentHub.list();
         return sendJson(res, 200, {
           ok: true,
           version: info.version ?? "",
@@ -184,6 +213,116 @@ function createBridge(options = {}) {
           killed: info.killed ?? !!gate.killed,
           speed: info.speed ?? "",
           bridgePort: actualPort,
+          registeredAgents: hubStatus.agents.length,
+          activeLease: hubStatus.activeLease,
+          queueDepth: hubStatus.queueDepth,
+        });
+      }
+
+      if (method === "GET" && pathname === "/v1/agents") {
+        const params = new URLSearchParams(queryString);
+        const prune =
+          params.get("prune") === "1" || params.get("prune") === "true";
+        return sendJson(res, 200, {
+          ok: true,
+          ...agentHub.list({ prune }),
+        });
+      }
+
+      if (method === "POST" && pathname === "/v1/agents/register") {
+        const body = await readJsonBody(req);
+        const agent = agentHub.register(body);
+        return sendJson(res, 200, {
+          ok: true,
+          agent,
+          agentId: agent.agentId,
+        });
+      }
+
+      const heartbeatMatch = /^\/v1\/agents\/([^/]+)\/heartbeat$/.exec(
+        pathname,
+      );
+      if (method === "POST" && heartbeatMatch) {
+        await readJsonBody(req);
+        const targetId = decodeURIComponent(heartbeatMatch[1]);
+        const agent = agentHub.heartbeat(targetId);
+        if (!agent) {
+          return sendJson(res, 404, {
+            ok: false,
+            error: "Agent not found.",
+          });
+        }
+        return sendJson(res, 200, { ok: true, agent });
+      }
+
+      const agentDeleteMatch = /^\/v1\/agents\/([^/]+)$/.exec(pathname);
+      if (method === "DELETE" && agentDeleteMatch) {
+        const targetId = decodeURIComponent(agentDeleteMatch[1]);
+        const removed = agentHub.unregister(targetId);
+        if (!removed) {
+          return sendJson(res, 404, {
+            ok: false,
+            error: "Agent not found.",
+          });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          agentId: targetId,
+          removed: true,
+        });
+      }
+
+      if (method === "POST" && pathname === "/v1/lease/acquire") {
+        const body = await readJsonBody(req);
+        if (!assertGate(res)) return;
+        const agentId = resolveAgentId(req, body);
+        if (!agentId) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: "agentId is required.",
+          });
+        }
+        const result = await agentHub.acquireLease({
+          agentId,
+          ttlMs: body.ttlMs,
+          waitMs: body.waitMs,
+          priority: body.priority,
+        });
+        if (safetyGate?.isBlocked?.()) {
+          if (!result.extended) {
+            try {
+              agentHub.releaseLease({
+                agentId,
+                leaseId: result.lease.leaseId,
+              });
+            } catch {
+              // Ignore release races during safety shutdown.
+            }
+          }
+          assertGate(res);
+          return;
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          lease: result.lease,
+          extended: result.extended,
+        });
+      }
+
+      if (method === "POST" && pathname === "/v1/lease/release") {
+        const body = await readJsonBody(req);
+        const agentId = resolveAgentId(req, body);
+        if (!agentId) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: "agentId is required.",
+          });
+        }
+        const result = agentHub.releaseLease({ agentId });
+        return sendJson(res, 200, {
+          ok: true,
+          released: result.released,
+          wokenAgentId: result.wokenAgentId ?? null,
         });
       }
 
@@ -211,6 +350,7 @@ function createBridge(options = {}) {
           safetyGate.pressEscape(now);
           safetyGate.pressEscape(now);
         }
+        agentHub.drain("Stopped");
         await onStop?.();
         return sendJson(res, 200, { ok: true, killed: true });
       }
@@ -232,8 +372,20 @@ function createBridge(options = {}) {
             error: "Task handler not configured.",
           });
         }
-        const result = await runTask(prompt);
-        return sendJson(res, 200, { ok: true, result });
+        const agentId = resolveAgentId(req, body) || ANONYMOUS_AGENT_ID;
+        const turn = await agentHub.acquireTurn({
+          agentId,
+          ttlMs: body.ttlMs,
+          waitMs: body.waitMs,
+          priority: body.priority,
+        });
+        try {
+          if (!assertGate(res)) return;
+          const result = await runTask(prompt);
+          return sendJson(res, 200, { ok: true, result });
+        } finally {
+          turn.release();
+        }
       }
 
       if (method === "POST" && pathname === "/v1/steps") {
@@ -252,18 +404,63 @@ function createBridge(options = {}) {
             error: "Steps handler not configured.",
           });
         }
-        const result = await executeSteps(validated);
-        return sendJson(res, 200, { ok: true, result });
+        const agentId = resolveAgentId(req, body) || ANONYMOUS_AGENT_ID;
+        const turn = await agentHub.acquireTurn({
+          agentId,
+          ttlMs: body.ttlMs,
+          waitMs: body.waitMs,
+          priority: body.priority,
+        });
+        try {
+          if (!assertGate(res)) return;
+          const result = await executeSteps(validated);
+          return sendJson(res, 200, { ok: true, result });
+        } finally {
+          turn.release();
+        }
       }
 
       if (method === "POST" && pathname === "/v1/annotate") {
         const body = await readJsonBody(req);
         if (!assertGate(res)) return;
+        const agentId = resolveAgentId(req, body);
+        const agent = agentId ? agentHub.get(agentId) : null;
+        if (agent) agentHub.heartbeat(agent.agentId);
+
+        const input = { ...body };
+        if (
+          agent &&
+          typeof input.kind === "string" &&
+          input.kind.trim().toLowerCase() !== "clear"
+        ) {
+          if (
+            input.text === undefined ||
+            input.text === null ||
+            input.text === ""
+          ) {
+            input.text = agent.name;
+          }
+          if (
+            input.color === undefined ||
+            input.color === null ||
+            input.color === ""
+          ) {
+            input.color = agent.color;
+          }
+        }
+
         let normalized;
         try {
-          normalized = normalizeAnnotation(body);
+          normalized = normalizeAnnotation(input);
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: err.message });
+        }
+        if (agent && normalized.kind !== "clear") {
+          normalized = {
+            ...normalized,
+            agentId: agent.agentId,
+            agentName: agent.name,
+          };
         }
         if (!assertGate(res)) return;
         if (typeof onAnnotate !== "function") {
@@ -278,17 +475,30 @@ function createBridge(options = {}) {
 
       return sendJson(res, 404, { ok: false, error: "Not found" });
     } catch (err) {
-      if (err?.statusCode === 400 || err?.statusCode === 413) {
-        return sendJson(res, err.statusCode, { ok: false, error: err.message });
+      if (err?.statusCode === 423) {
+        return sendJson(res, 423, {
+          ok: false,
+          error: err.message,
+          holder: err.holder ?? null,
+          queueDepth: err.queueDepth ?? 0,
+        });
       }
-      if (isSafetyError(err, safetyGate)) {
-        const gateState = safetyGate.state?.() ?? {};
+      if (err?.statusCode === 409 || isSafetyError(err, safetyGate)) {
+        const gateState = safetyGate?.state?.() ?? {};
         return sendJson(res, 409, {
           ok: false,
           error: err.message,
+          ...(err?.holder ? { holder: err.holder } : {}),
           killed: !!gateState.killed,
           paused: !!gateState.paused,
         });
+      }
+      if (
+        err?.statusCode === 400 ||
+        err?.statusCode === 410 ||
+        err?.statusCode === 413
+      ) {
+        return sendJson(res, err.statusCode, { ok: false, error: err.message });
       }
       return sendJson(res, 500, {
         ok: false,
@@ -310,6 +520,8 @@ function createBridge(options = {}) {
   }
 
   function close() {
+    unsubscribeGate?.();
+    if (ownsHub) agentHub.destroy();
     return new Promise((resolve) => {
       if (!server.listening) return resolve();
       server.close(() => resolve());
@@ -319,6 +531,7 @@ function createBridge(options = {}) {
   return {
     server,
     token,
+    agentHub,
     get port() {
       return actualPort;
     },

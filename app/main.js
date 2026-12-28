@@ -65,6 +65,7 @@ const {
   encodeFastFrame,
 } = require("./frame-diff");
 const { createBridge, DEFAULT_BRIDGE_PORT } = require("./bridge");
+const { createAgentHub } = require("./agent-hub");
 const { saveFile } = require("./save-file");
 const { windowsApps, openWindowsApp } = require("./windows-apps");
 const Live = require("./realtime");
@@ -1806,15 +1807,18 @@ async function safeCursor() {
     return null;
   }
 }
+const agentHub = createAgentHub();
 const safetyGate = createSafetyGate({
   getCursor: safeCursor,
   onKill: () => {
+    agentHub.drain("Stopped");
     clearTimeout(escapeTimer);
     clearOverlay();
     stop();
     if (bar && !bar.isDestroyed()) hideBar();
   },
   onMousePause: (reason) => {
+    agentHub.drain(reason || "Paused — you took over");
     if (live) live.interrupt();
     else cancel();
     finish(tr(reason), "paused");
@@ -4706,6 +4710,7 @@ else
         port: bridgePort,
         tokenPath: bridgeTokenPath,
         safetyGate,
+        agentHub,
         getHealth: () => {
           const gate = safetyGate.state();
           return {

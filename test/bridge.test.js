@@ -115,6 +115,9 @@ test("createBridge binds strictly to 127.0.0.1, enforces Bearer auth, and serves
     killed: false,
     speed: "turbo",
     bridgePort: info.port,
+    registeredAgents: 0,
+    activeLease: null,
+    queueDepth: 0,
   });
 
   // GET /v1/screenshot
@@ -297,7 +300,7 @@ test("MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and sa
     { jsonrpc: "2.0", id: 2, result: {} },
   );
 
-  // tools/list exposes all 6 tools
+  // tools/list exposes all 9 tools
   const list = await mcp.handleMessage({
     jsonrpc: "2.0",
     id: 3,
@@ -312,9 +315,12 @@ test("MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and sa
       "opensky_execute_steps",
       "opensky_annotate",
       "opensky_stop",
+      "opensky_list_agents",
+      "opensky_acquire_lease",
+      "opensky_release_lease",
     ],
   );
-  assert.equal(TOOLS.length, 6);
+  assert.equal(TOOLS.length, 9);
 
   // tools/call -> opensky_status
   const statusCall = await mcp.handleMessage({
@@ -400,4 +406,492 @@ test("MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and sa
     id: 99,
     result: {},
   });
+});
+
+test("multi-agent HTTP bridge: register, heartbeat, concurrent screenshots/annotations, lease contention, and human takeover", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opensky-multi-agent-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const safetyGate = createSafetyGate();
+  const annotations = [];
+  const executionLog = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+
+  const bridge = createBridge({
+    port: 0,
+    tokenPath: path.join(dir, "bridge-token"),
+    safetyGate,
+    getHealth: () => ({ version: "0.9.19", provider: "groq", busy: false }),
+    getScreenshot: async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        image: "data:image/jpeg;base64,SHOT",
+        width: 1280,
+        height: 720,
+        mimeType: "image/jpeg",
+      };
+    },
+    runTask: async (prompt) => {
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      executionLog.push(`task:start:${prompt}`);
+      await new Promise((r) => setTimeout(r, 35));
+      executionLog.push(`task:end:${prompt}`);
+      inFlight--;
+      return { prompt };
+    },
+    executeSteps: async (steps) => {
+      inFlight++;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      executionLog.push(`steps:start:${steps.length}`);
+      await new Promise((r) => setTimeout(r, 35));
+      executionLog.push(`steps:end:${steps.length}`);
+      inFlight--;
+      return { count: steps.length };
+    },
+    onAnnotate: (annotation) => {
+      annotations.push(annotation);
+    },
+    onStop: () => {},
+  });
+
+  const info = await bridge.listen();
+  t.after(() => bridge.close());
+
+  const url = `http://127.0.0.1:${info.port}`;
+  const auth = {
+    Authorization: `Bearer ${info.token}`,
+    "Content-Type": "application/json",
+  };
+
+  // Auth required on new endpoints
+  assert.equal((await fetch(`${url}/v1/agents`)).status, 401);
+  assert.equal(
+    (await fetch(`${url}/v1/agents/register`, { method: "POST" })).status,
+    401,
+  );
+  assert.equal(
+    (await fetch(`${url}/v1/lease/acquire`, { method: "POST" })).status,
+    401,
+  );
+
+  // Register multiple agents
+  const chiefRes = await fetch(`${url}/v1/agents/register`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      name: "Chief",
+      role: "coordinator",
+      priority: 10,
+    }),
+  });
+  assert.equal(chiefRes.status, 200);
+  const chief = (await chiefRes.json()).agent;
+
+  const archRes = await fetch(`${url}/v1/agents/register`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      name: "Architect",
+      role: "coding",
+      priority: 5,
+    }),
+  });
+  assert.equal(archRes.status, 200);
+  const arch = (await archRes.json()).agent;
+  assert.notEqual(chief.agentId, arch.agentId);
+  assert.notEqual(chief.color, arch.color);
+
+  // Re-registering same name updates lastSeenAt without creating duplicate
+  await new Promise((r) => setTimeout(r, 5));
+  const reChief = await (
+    await fetch(`${url}/v1/agents/register`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ name: "Chief", role: "lead" }),
+    })
+  ).json();
+  assert.equal(reChief.agentId, chief.agentId);
+  assert.ok(reChief.agent.lastSeenAt >= chief.lastSeenAt);
+
+  // Heartbeat
+  const hbRes = await fetch(
+    `${url}/v1/agents/${encodeURIComponent(arch.agentId)}/heartbeat`,
+    { method: "POST", headers: auth, body: "{}" },
+  );
+  assert.equal(hbRes.status, 200);
+  assert.ok((await hbRes.json()).agent.lastSeenAt >= arch.lastSeenAt);
+
+  // Health & GET /v1/agents reflect registered agents
+  const health = await (
+    await fetch(`${url}/v1/health`, { headers: auth })
+  ).json();
+  assert.equal(health.registeredAgents, 2);
+  assert.equal(health.activeLease, null);
+  assert.equal(health.queueDepth, 0);
+
+  const agentsList = await (
+    await fetch(`${url}/v1/agents`, { headers: auth })
+  ).json();
+  assert.equal(agentsList.agents.length, 2);
+
+  // Concurrent screenshots & color/name-tagged annotations while another bot holds lease
+  const leaseChief = await fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ agentId: chief.agentId, ttlMs: 5000 }),
+  });
+  assert.equal(leaseChief.status, 200);
+
+  const [shotA, shotB, annChief, annArch, annOverride] = await Promise.all([
+    fetch(`${url}/v1/screenshot`, {
+      headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+    }),
+    fetch(`${url}/v1/screenshot`, {
+      headers: { ...auth, "X-Opensky-Agent": arch.agentId },
+    }),
+    fetch(`${url}/v1/annotate`, {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+      body: JSON.stringify({ kind: "callout", x: 120, y: 120 }),
+    }),
+    fetch(`${url}/v1/annotate`, {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": arch.agentId },
+      body: JSON.stringify({ kind: "ring", x: 400, y: 300 }),
+    }),
+    fetch(`${url}/v1/annotate`, {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": arch.agentId },
+      body: JSON.stringify({
+        kind: "box",
+        x: 50,
+        y: 50,
+        w: 100,
+        h: 100,
+        text: "Custom label",
+        color: "ok",
+      }),
+    }),
+  ]);
+  assert.equal(shotA.status, 200);
+  assert.equal(shotB.status, 200);
+  assert.equal(annChief.status, 200);
+  assert.equal(annArch.status, 200);
+  assert.equal(annOverride.status, 200);
+
+  const annChiefBody = (await annChief.json()).annotation;
+  assert.equal(annChiefBody.text, "Chief");
+  assert.equal(annChiefBody.color, chief.color);
+
+  const annArchBody = (await annArch.json()).annotation;
+  assert.equal(annArchBody.text, "Architect");
+  assert.equal(annArchBody.color, arch.color);
+
+  const annOverrideBody = (await annOverride.json()).annotation;
+  assert.equal(annOverrideBody.text, "Custom label");
+  assert.equal(annOverrideBody.color, "ok");
+
+  // Chief already holds explicit lease: /v1/steps reuses it and does NOT release it
+  const chiefSteps = await fetch(`${url}/v1/steps`, {
+    method: "POST",
+    headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+    body: JSON.stringify({ steps: [{ action: "scroll", dy: 100 }] }),
+  });
+  assert.equal(chiefSteps.status, 200);
+  const midHealth = await (
+    await fetch(`${url}/v1/health`, { headers: auth })
+  ).json();
+  assert.equal(midHealth.activeLease.agentId, chief.agentId);
+
+  // Lease contention: Architect queues behind Chief; 423 returned on timeout
+  const archQueued = fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      agentId: arch.agentId,
+      ttlMs: 5000,
+      waitMs: 3000,
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const lockedTimeout = await fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      agentId: "timeout-bot",
+      ttlMs: 1000,
+      waitMs: 30,
+    }),
+  });
+  assert.equal(lockedTimeout.status, 423);
+  const lockedBody = await lockedTimeout.json();
+  assert.equal(lockedBody.holder.agentId, chief.agentId);
+  assert.equal(lockedBody.queueDepth, 1);
+
+  // Releasing Chief wakes Architect immediately
+  const relChief = await fetch(`${url}/v1/lease/release`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ agentId: chief.agentId }),
+  });
+  assert.equal(relChief.status, 200);
+  assert.equal((await relChief.json()).wokenAgentId, arch.agentId);
+  assert.equal((await archQueued).status, 200);
+
+  // TTL auto-expiry prevents deadlocks when Architect doesn't release
+  await fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ agentId: arch.agentId, ttlMs: 45 }),
+  });
+  const chiefAfterTtl = await fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      agentId: chief.agentId,
+      ttlMs: 5000,
+      waitMs: 1000,
+    }),
+  });
+  assert.equal(chiefAfterTtl.status, 200);
+  await fetch(`${url}/v1/lease/release`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ agentId: chief.agentId }),
+  });
+
+  // Concurrent /v1/task and /v1/steps without explicit leases serialize strictly
+  executionLog.length = 0;
+  maxConcurrent = 0;
+  const [t1, t2, t3] = await Promise.all([
+    fetch(`${url}/v1/task`, {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+      body: JSON.stringify({ prompt: "one" }),
+    }),
+    fetch(`${url}/v1/steps`, {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": arch.agentId },
+      body: JSON.stringify({ steps: [{ action: "scroll", dy: 50 }] }),
+    }),
+    fetch(`${url}/v1/task`, {
+      method: "POST",
+      headers: auth, // anonymous fallback
+      body: JSON.stringify({ prompt: "anon" }),
+    }),
+  ]);
+  assert.equal(t1.status, 200);
+  assert.equal(t2.status, 200);
+  assert.equal(t3.status, 200);
+  assert.equal(maxConcurrent, 1);
+
+  // Human takeover (physical mouse pause) revokes active lease and drains queued bots immediately
+  await fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ agentId: chief.agentId, ttlMs: 5000 }),
+  });
+  const queuedTask = fetch(`${url}/v1/task`, {
+    method: "POST",
+    headers: { ...auth, "X-Opensky-Agent": arch.agentId },
+    body: JSON.stringify({ prompt: "queued during mouse takeover" }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  safetyGate.startExecution({ x: 100, y: 100 }, 1000);
+  assert.equal(safetyGate.sampleCursor({ x: 250, y: 100 }, 1500), true);
+  const drainedRes = await queuedTask;
+  assert.equal(drainedRes.status, 409);
+  const drainedJson = await drainedRes.json();
+  assert.equal(drainedJson.paused, true);
+  assert.match(drainedJson.error, /Paused — you took over/);
+  assert.equal(
+    (await (await fetch(`${url}/v1/agents`, { headers: auth })).json())
+      .activeLease,
+    null,
+  );
+
+  // Reset gate, test double-Esc and /v1/stop drain
+  safetyGate.beginRun();
+  await fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ agentId: chief.agentId, ttlMs: 5000 }),
+  });
+  const queuedEsc = fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      agentId: arch.agentId,
+      ttlMs: 5000,
+      waitMs: 5000,
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  safetyGate.pressEscape(5000);
+  safetyGate.pressEscape(5100);
+  const escRes = await queuedEsc;
+  assert.equal(escRes.status, 409);
+  assert.match((await escRes.json()).error, /Stopped/);
+
+  safetyGate.beginRun();
+  await fetch(`${url}/v1/lease/acquire`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ agentId: chief.agentId, ttlMs: 5000 }),
+  });
+  const queuedStop = fetch(`${url}/v1/steps`, {
+    method: "POST",
+    headers: { ...auth, "X-Opensky-Agent": arch.agentId },
+    body: JSON.stringify({ steps: [{ action: "scroll", dy: 100 }] }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const stopRes = await fetch(`${url}/v1/stop`, {
+    method: "POST",
+    headers: auth,
+    body: "{}",
+  });
+  assert.equal(stopRes.status, 200);
+  const stopDrained = await queuedStop;
+  assert.equal(stopDrained.status, 409);
+  assert.match((await stopDrained.json()).error, /Stopped/);
+
+  // Unregister agent
+  const delRes = await fetch(
+    `${url}/v1/agents/${encodeURIComponent(arch.agentId)}`,
+    { method: "DELETE", headers: auth },
+  );
+  assert.equal(delRes.status, 200);
+  const afterDel = await (
+    await fetch(`${url}/v1/agents`, { headers: auth })
+  ).json();
+  assert.deepEqual(
+    afterDel.agents.map((a) => a.agentId),
+    [chief.agentId],
+  );
+});
+
+test("MCP bridge auto-registers with OPENSKY_AGENT_NAME, sends X-Opensky-Agent, exposes lease/agent tools, and unregisters on exit", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opensky-mcp-multi-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const safetyGate = createSafetyGate();
+  const seenAnnotations = [];
+  const bridge = createBridge({
+    port: 0,
+    tokenPath: path.join(dir, "bridge-token"),
+    safetyGate,
+    getHealth: () => ({ version: "0.9.19", provider: "groq", busy: false }),
+    onAnnotate: (ann) => seenAnnotations.push(ann),
+    onStop: () => {},
+  });
+  const info = await bridge.listen();
+  t.after(() => bridge.close());
+
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let buffer = "";
+  const replies = [];
+  stdout.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    let nl;
+    while ((nl = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (line) replies.push(JSON.parse(line));
+    }
+  });
+
+  const stdio = startStdioServer({
+    stdin,
+    stdout,
+    env: {
+      OPENSKY_BRIDGE_PORT: String(info.port),
+      OPENSKY_BRIDGE_TOKEN: info.token,
+      OPENSKY_AGENT_NAME: "Chief",
+      OPENSKY_AGENT_ROLE: "coordinator",
+    },
+    exitOnSignal: false,
+  });
+
+  await stdio.ready;
+  assert.ok(stdio.client.agentId);
+
+  // Also test default OPENSKY_AGENT_NAME ("mcp-agent") on a second client
+  const defaultClient = createBridgeClient({
+    port: info.port,
+    token: info.token,
+    env: {},
+  });
+  const defaultReg = await defaultClient.register();
+  assert.equal(defaultReg.agent.name, "mcp-agent");
+
+  const sendRpc = async (msg) => {
+    const before = replies.length;
+    stdin.write(JSON.stringify(msg) + "\n");
+    while (replies.length === before) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return replies[replies.length - 1];
+  };
+
+  // opensky_list_agents shows both registered bots
+  const listReply = await sendRpc({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "opensky_list_agents", arguments: {} },
+  });
+  const listed = JSON.parse(listReply.result.content[0].text);
+  assert.equal(listed.agents.length, 2);
+
+  // opensky_annotate sends X-Opensky-Agent header so Chief tags the overlay
+  const annReply = await sendRpc({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "opensky_annotate",
+      arguments: { kind: "callout", x: 300, y: 300 },
+    },
+  });
+  assert.equal(annReply.result.isError, undefined);
+  assert.equal(seenAnnotations[0].text, "Chief");
+  assert.equal(seenAnnotations[0].agentId, stdio.client.agentId);
+
+  // opensky_acquire_lease and opensky_release_lease
+  const acqReply = await sendRpc({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "opensky_acquire_lease",
+      arguments: { ttlMs: 5000, waitMs: 1000 },
+    },
+  });
+  const acqData = JSON.parse(acqReply.result.content[0].text);
+  assert.equal(acqData.ok, true);
+  assert.equal(acqData.lease.agentId, stdio.client.agentId);
+
+  const relReply = await sendRpc({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "opensky_release_lease", arguments: {} },
+  });
+  assert.equal(JSON.parse(relReply.result.content[0].text).released, true);
+
+  // Closing stdin triggers unregister on exit
+  stdin.end();
+  await new Promise((r) => setTimeout(r, 50));
+  const afterClose = await (
+    await fetch(`http://127.0.0.1:${info.port}/v1/agents`, {
+      headers: { Authorization: `Bearer ${info.token}` },
+    })
+  ).json();
+  assert.deepEqual(
+    afterClose.agents.map((a) => a.name),
+    ["mcp-agent"],
+  );
 });
