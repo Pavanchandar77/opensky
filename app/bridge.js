@@ -5,6 +5,7 @@ const path = require("node:path");
 const { validate } = require("./commands");
 const { normalizeAnnotation } = require("./annotations");
 const { createAgentHub, ANONYMOUS_AGENT_ID } = require("./agent-hub");
+const { createSwarm } = require("./swarm");
 
 const DEFAULT_BRIDGE_PORT = 38417;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -128,6 +129,17 @@ function resolveAgentId(req, body) {
   return "";
 }
 
+function resolveSwarmAgentId(req, body) {
+  if (typeof body?.agentId === "string" && body.agentId.trim()) {
+    return body.agentId.trim();
+  }
+  const header = req.headers?.["x-opensky-agent"];
+  if (typeof header === "string" && header.trim()) {
+    return header.trim();
+  }
+  return "";
+}
+
 /**
  * Create a loopback-only authenticated HTTP bridge for local MCP/CLI agents.
  */
@@ -139,6 +151,7 @@ function createBridge(options = {}) {
     env = process.env,
     safetyGate,
     agentHub: providedHub,
+    swarm: providedSwarm,
     getHealth,
     getScreenshot,
     runTask,
@@ -149,12 +162,20 @@ function createBridge(options = {}) {
 
   const ownsHub = !providedHub;
   const agentHub = providedHub ?? createAgentHub();
+  const swarm = providedSwarm ?? createSwarm({ agentHub, safetyGate });
+  const sseResponses = new Set();
+
   const unsubscribeGate = safetyGate?.subscribe?.(({ type, reason }) => {
     if (type === "kill") {
       agentHub.drain("Stopped");
+      swarm.halt(reason || "Stopped");
     } else if (type === "pause") {
       agentHub.drain(reason || "Paused — you took over");
+      swarm.halt(reason || "Paused — you took over");
     }
+  });
+  const unsubscribeHub = agentHub?.subscribe?.((event) => {
+    swarm.recordLeaseChanged?.(event);
   });
 
   const port =
@@ -351,8 +372,186 @@ function createBridge(options = {}) {
           safetyGate.pressEscape(now);
         }
         agentHub.drain("Stopped");
+        swarm.halt("Stopped");
         await onStop?.();
         return sendJson(res, 200, { ok: true, killed: true });
+      }
+
+      if (method === "POST" && pathname === "/v1/swarm/plan") {
+        const body = await readJsonBody(req);
+        const plan = swarm.plan({
+          goal: body.goal,
+          subtasks: body.subtasks,
+          autoAssign: body.autoAssign,
+        });
+        return sendJson(res, 200, { ok: true, ...plan });
+      }
+
+      if (method === "GET" && pathname === "/v1/swarm/tasks") {
+        const params = new URLSearchParams(queryString);
+        const data = swarm.listTasks({
+          goalId: params.get("goalId") || undefined,
+          assignee: params.get("assignee") || undefined,
+          role: params.get("role") || undefined,
+          status: params.get("status") || undefined,
+        });
+        return sendJson(res, 200, { ok: true, ...data });
+      }
+
+      const claimMatch = /^\/v1\/swarm\/tasks\/([^/]+)\/claim$/.exec(pathname);
+      if (method === "POST" && claimMatch) {
+        const taskId = decodeURIComponent(claimMatch[1]);
+        const body = await readJsonBody(req);
+        const agentId = resolveSwarmAgentId(req, body);
+        const task = swarm.claim(taskId, { agentId });
+        return sendJson(res, 200, { ok: true, task });
+      }
+
+      const completeMatch = /^\/v1\/swarm\/tasks\/([^/]+)\/complete$/.exec(
+        pathname,
+      );
+      if (method === "POST" && completeMatch) {
+        const taskId = decodeURIComponent(completeMatch[1]);
+        const body = await readJsonBody(req);
+        const agentId = resolveSwarmAgentId(req, body);
+        const result = swarm.complete(taskId, {
+          agentId,
+          result: body.result,
+          artifacts: body.artifacts,
+          nextMessage: body.nextMessage,
+        });
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      const failMatch = /^\/v1\/swarm\/tasks\/([^/]+)\/fail$/.exec(pathname);
+      if (method === "POST" && failMatch) {
+        const taskId = decodeURIComponent(failMatch[1]);
+        const body = await readJsonBody(req);
+        const agentId = resolveSwarmAgentId(req, body);
+        const task = swarm.fail(taskId, { agentId, error: body.error });
+        return sendJson(res, 200, { ok: true, task });
+      }
+
+      if (method === "POST" && pathname === "/v1/messages") {
+        const body = await readJsonBody(req);
+        const message = swarm.postMessage(body, { headerAgent: headerAgentId });
+        return sendJson(res, 200, { ok: true, message });
+      }
+
+      if (method === "GET" && pathname === "/v1/messages") {
+        const params = new URLSearchParams(queryString);
+        const sinceRaw = params.get("since");
+        const limitRaw = params.get("limit");
+        const data = swarm.readMessages({
+          for: params.get("for") || undefined,
+          since: sinceRaw !== null ? sinceRaw : undefined,
+          channel: params.get("channel") || undefined,
+          limit: limitRaw !== null ? limitRaw : undefined,
+        });
+        return sendJson(res, 200, { ok: true, ...data });
+      }
+
+      if (method === "GET" && pathname === "/v1/state") {
+        const params = new URLSearchParams(queryString);
+        const key = params.get("key");
+        const data = key ? swarm.getState(key) : swarm.getState();
+        return sendJson(res, 200, { ok: true, ...data });
+      }
+
+      if (method === "POST" && pathname === "/v1/state") {
+        const body = await readJsonBody(req);
+        const updatedBy =
+          (typeof body.updatedBy === "string" && body.updatedBy.trim()) ||
+          headerAgentId ||
+          "bridge";
+        const entry = swarm.setState(body.key, {
+          value: body.value,
+          expectedVersion: body.expectedVersion,
+          updatedBy,
+        });
+        return sendJson(res, 200, { ok: true, ...entry });
+      }
+
+      const statePutMatch = /^\/v1\/state\/([^/]+)$/.exec(pathname);
+      if (method === "PUT" && statePutMatch) {
+        const key = decodeURIComponent(statePutMatch[1]);
+        const body = await readJsonBody(req);
+        const updatedBy =
+          (typeof body.updatedBy === "string" && body.updatedBy.trim()) ||
+          headerAgentId ||
+          "bridge";
+        const entry = swarm.setState(key, {
+          value: body.value,
+          expectedVersion: body.expectedVersion,
+          updatedBy,
+        });
+        return sendJson(res, 200, { ok: true, ...entry });
+      }
+
+      if (method === "GET" && pathname === "/v1/events") {
+        const params = new URLSearchParams(queryString);
+        const agentFilter = (params.get("agentId") || "").trim();
+        const lastEventIdHeader = req.headers?.["last-event-id"];
+        const rawSince =
+          params.get("since") ??
+          (typeof lastEventIdHeader === "string" ? lastEventIdHeader : "");
+        const sinceSeq =
+          rawSince !== "" && Number.isFinite(Number(rawSince))
+            ? Number(rawSince)
+            : null;
+
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-store",
+          Connection: "keep-alive",
+        });
+        res.flushHeaders?.();
+        res.write(": connected\n\n");
+        sseResponses.add(res);
+
+        const shouldDeliver = (event) => {
+          if (event.type !== "message" || !agentFilter) return true;
+          const msg = event.message;
+          if (!msg || msg.to === null) return true;
+          const resolved =
+            agentHub.get(agentFilter) ??
+            agentHub.list().agents.find((a) => a.name === agentFilter);
+          const matchers = new Set([agentFilter]);
+          if (resolved) {
+            matchers.add(resolved.agentId);
+            if (resolved.name) matchers.add(resolved.name);
+          }
+          return (
+            matchers.has(msg.to) ||
+            (msg.toName != null && matchers.has(msg.toName))
+          );
+        };
+
+        const writeEvent = (event) => {
+          if (res.writableEnded || res.destroyed) return;
+          if (!shouldDeliver(event)) return;
+          res.write(
+            `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+          );
+        };
+
+        if (sinceSeq !== null) {
+          for (const event of swarm.getEvents({ since: sinceSeq })) {
+            writeEvent(event);
+          }
+        }
+
+        const unsub = swarm.subscribe(writeEvent);
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          unsub();
+          sseResponses.delete(res);
+        };
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        return;
       }
 
       if (method === "POST" && pathname === "/v1/task") {
@@ -489,12 +688,16 @@ function createBridge(options = {}) {
           ok: false,
           error: err.message,
           ...(err?.holder ? { holder: err.holder } : {}),
+          ...(err?.currentVersion !== undefined
+            ? { currentVersion: err.currentVersion }
+            : {}),
           killed: !!gateState.killed,
           paused: !!gateState.paused,
         });
       }
       if (
         err?.statusCode === 400 ||
+        err?.statusCode === 404 ||
         err?.statusCode === 410 ||
         err?.statusCode === 413
       ) {
@@ -521,10 +724,21 @@ function createBridge(options = {}) {
 
   function close() {
     unsubscribeGate?.();
+    unsubscribeHub?.();
+    swarm.destroy?.();
+    for (const sseRes of [...sseResponses]) {
+      try {
+        sseRes.end();
+      } catch {
+        // Ignore already closed SSE streams.
+      }
+    }
+    sseResponses.clear();
     if (ownsHub) agentHub.destroy();
     return new Promise((resolve) => {
       if (!server.listening) return resolve();
       server.close(() => resolve());
+      server.closeAllConnections?.();
     });
   }
 
@@ -532,6 +746,7 @@ function createBridge(options = {}) {
     server,
     token,
     agentHub,
+    swarm,
     get port() {
       return actualPort;
     },

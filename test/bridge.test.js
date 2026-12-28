@@ -300,7 +300,7 @@ test("MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and sa
     { jsonrpc: "2.0", id: 2, result: {} },
   );
 
-  // tools/list exposes all 9 tools
+  // tools/list exposes all 17 tools
   const list = await mcp.handleMessage({
     jsonrpc: "2.0",
     id: 3,
@@ -318,9 +318,17 @@ test("MCP JSON-RPC 2.0 server handles initialize, tools/list, tools/call, and sa
       "opensky_list_agents",
       "opensky_acquire_lease",
       "opensky_release_lease",
+      "opensky_swarm_plan",
+      "opensky_swarm_tasks",
+      "opensky_swarm_claim",
+      "opensky_swarm_complete",
+      "opensky_send_message",
+      "opensky_read_messages",
+      "opensky_get_state",
+      "opensky_set_state",
     ],
   );
-  assert.equal(TOOLS.length, 9);
+  assert.equal(TOOLS.length, 17);
 
   // tools/call -> opensky_status
   const statusCall = await mcp.handleMessage({
@@ -894,4 +902,407 @@ test("MCP bridge auto-registers with OPENSKY_AGENT_NAME, sends X-Opensky-Agent, 
     afterClose.agents.map((a) => a.name),
     ["mcp-agent"],
   );
+});
+
+function createSseReader(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let sawConnected = false;
+
+  return {
+    get sawConnected() {
+      return sawConnected;
+    },
+    async read(count, timeoutMs = 2000) {
+      const events = [];
+      const deadline = Date.now() + timeoutMs;
+      while (events.length < count && Date.now() < deadline) {
+        let timer;
+        const result = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => {
+            timer = setTimeout(
+              () => resolve({ done: true, value: undefined }),
+              Math.max(10, deadline - Date.now()),
+            );
+          }),
+        ]);
+        clearTimeout(timer);
+        if (result.done) break;
+        buffer += decoder.decode(result.value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          if (frame.startsWith(": connected")) {
+            sawConnected = true;
+            continue;
+          }
+          const parsed = {};
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("id: ")) parsed.id = Number(line.slice(4));
+            else if (line.startsWith("event: ")) parsed.event = line.slice(7);
+            else if (line.startsWith("data: ")) {
+              parsed.data = JSON.parse(line.slice(6));
+            }
+          }
+          if (parsed.event) events.push(parsed);
+        }
+      }
+      return events;
+    },
+    cancel() {
+      return reader.cancel();
+    },
+  };
+}
+
+test("swarm HTTP endpoints, SSE events, 401 auth, human takeover, and clean close with open SSE stream", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opensky-bridge-swarm-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const safetyGate = createSafetyGate();
+  const bridge = createBridge({
+    port: 0,
+    tokenPath: path.join(dir, "bridge-token"),
+    safetyGate,
+  });
+  const info = await bridge.listen();
+  t.after(() => bridge.close());
+
+  const url = `http://127.0.0.1:${info.port}`;
+  const auth = {
+    Authorization: `Bearer ${info.token}`,
+    "Content-Type": "application/json",
+  };
+
+  // 401 without Bearer auth on all new swarm routes
+  for (const [method, route] of [
+    ["POST", "/v1/swarm/plan"],
+    ["GET", "/v1/swarm/tasks"],
+    ["POST", "/v1/swarm/tasks/t1/claim"],
+    ["POST", "/v1/swarm/tasks/t1/complete"],
+    ["POST", "/v1/swarm/tasks/t1/fail"],
+    ["POST", "/v1/messages"],
+    ["GET", "/v1/messages"],
+    ["GET", "/v1/state"],
+    ["PUT", "/v1/state/k"],
+    ["POST", "/v1/state"],
+    ["GET", "/v1/events"],
+  ]) {
+    const res = await fetch(`${url}${route}`, { method });
+    assert.equal(res.status, 401, `${method} ${route}`);
+  }
+
+  // Register planner, modeling, materials, qa bots
+  const reg = async (name, role) =>
+    (
+      await (
+        await fetch(`${url}/v1/agents/register`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ name, role }),
+        })
+      ).json()
+    ).agent;
+
+  const chief = await reg("Chief", "planner");
+  const modeler = await reg("Modeler", "modeling");
+  const artist = await reg("Artist", "materials");
+
+  // Open SSE filtered for Modeler
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(
+    `${url}/v1/events?agentId=${encodeURIComponent(modeler.agentId)}`,
+    {
+      headers: { Authorization: `Bearer ${info.token}` },
+      signal: sseAbort.signal,
+    },
+  );
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get("content-type"), /text\/event-stream/);
+  const sse = createSseReader(sseRes);
+
+  // Plan 3D building workflow
+  const planRes = await fetch(`${url}/v1/swarm/plan`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      goal: "build a building",
+      subtasks: [
+        { id: "plan", title: "Plan layout", role: "planner" },
+        {
+          id: "model",
+          title: "Model geometry",
+          role: "modeling",
+          dependsOn: ["plan"],
+        },
+        {
+          id: "materials",
+          title: "Apply materials",
+          role: "materials",
+          dependsOn: ["model"],
+        },
+      ],
+    }),
+  });
+  assert.equal(planRes.status, 200);
+  const planData = await planRes.json();
+  const [tPlan, tModel, tMaterials] = planData.tasks;
+  assert.equal(tPlan.assignee, chief.agentId);
+  assert.equal(tModel.assignee, modeler.agentId);
+  assert.equal(tMaterials.assignee, artist.agentId);
+
+  // Blackboard PUT/POST/GET + 404 + 409 currentVersion
+  assert.equal(
+    (await fetch(`${url}/v1/state?key=missing`, { headers: auth })).status,
+    404,
+  );
+  const putRes = await fetch(`${url}/v1/state/building.dimensions`, {
+    method: "PUT",
+    headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+    body: JSON.stringify({
+      value: { floors: 5 },
+      expectedVersion: 0,
+    }),
+  });
+  assert.equal(putRes.status, 200);
+  assert.equal((await putRes.json()).version, 1);
+
+  const conflictRes = await fetch(`${url}/v1/state`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      key: "building.dimensions",
+      value: { floors: 6 },
+      expectedVersion: 0,
+    }),
+  });
+  assert.equal(conflictRes.status, 409);
+  assert.equal((await conflictRes.json()).currentVersion, 1);
+
+  // Claim and complete plan -> unlocks model + posts handoff
+  const claimPlan = await fetch(
+    `${url}/v1/swarm/tasks/${encodeURIComponent(tPlan.taskId)}/claim`,
+    {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+      body: "{}",
+    },
+  );
+  assert.equal(claimPlan.status, 200);
+
+  const compPlan = await fetch(
+    `${url}/v1/swarm/tasks/${encodeURIComponent(tPlan.taskId)}/complete`,
+    {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+      body: JSON.stringify({
+        result: { floors: 5 },
+        nextMessage: { to: "Modeler", text: "Ready to model" },
+      }),
+    },
+  );
+  assert.equal(compPlan.status, 200);
+  assert.equal((await compPlan.json()).unlocked.length, 1);
+
+  // Direct message to Artist (Modeler's SSE should NOT receive this)
+  await fetch(`${url}/v1/messages`, {
+    method: "POST",
+    headers: { ...auth, "X-Opensky-Agent": chief.agentId },
+    body: JSON.stringify({ to: "Artist", text: "Private for Artist" }),
+  });
+
+  // Read SSE events delivered to Modeler so far
+  // Expected: 3 task:created + 1 task:ready(plan) + 1 state:updated + 1 task:claimed + 1 task:completed + 1 task:ready(model) + 1 message(Ready to model) = 9
+  const sseBatch1 = await sse.read(9);
+  assert.equal(sse.sawConnected, true);
+  assert.equal(sseBatch1.length, 9);
+  assert.ok(
+    !sseBatch1.some(
+      (e) =>
+        e.event === "message" && e.data.message.text === "Private for Artist",
+    ),
+  );
+
+  // Replay via Last-Event-ID
+  const replayRes = await fetch(`${url}/v1/events`, {
+    headers: {
+      Authorization: `Bearer ${info.token}`,
+      "Last-Event-ID": String(sseBatch1[4].id),
+    },
+  });
+  const replayReader = createSseReader(replayRes);
+  const replayed = await replayReader.read(4);
+  assert.ok(replayed.every((e) => e.id > sseBatch1[4].id));
+  await replayReader.cancel();
+
+  // Human takeover via double-Esc cancels active tasks and emits swarm:halted once
+  safetyGate.pressEscape(1000);
+  safetyGate.pressEscape(1100);
+  const haltedBatch1 = await sse.read(2); // alert message + swarm:halted
+  assert.ok(haltedBatch1.some((e) => e.event === "swarm:halted"));
+
+  // Claims blocked with 409 while halted; reads/messages/state still work
+  const blockedClaim = await fetch(
+    `${url}/v1/swarm/tasks/${encodeURIComponent(tModel.taskId)}/claim`,
+    {
+      method: "POST",
+      headers: { ...auth, "X-Opensky-Agent": modeler.agentId },
+      body: "{}",
+    },
+  );
+  assert.equal(blockedClaim.status, 409);
+  assert.equal(
+    (await fetch(`${url}/v1/swarm/tasks`, { headers: auth })).status,
+    200,
+  );
+  assert.equal(
+    (
+      await fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ text: "Post-halt note" }),
+      })
+    ).status,
+    200,
+  );
+
+  // Reset safety gate, plan new task, then test POST /v1/stop emits exactly one swarm:halted
+  safetyGate.beginRun();
+  const plan2 = await (
+    await fetch(`${url}/v1/swarm/plan`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ goal: "resume test" }),
+    })
+  ).json();
+  assert.equal(plan2.status, "active");
+
+  const stopRes = await fetch(`${url}/v1/stop`, {
+    method: "POST",
+    headers: auth,
+    body: "{}",
+  });
+  assert.equal(stopRes.status, 200);
+
+  // Drain events up to swarm:halted and verify only one swarm:halted occurred for this stop
+  const afterStopEvents = await sse.read(4);
+  const haltedEvents = afterStopEvents.filter(
+    (e) => e.event === "swarm:halted",
+  );
+  assert.equal(haltedEvents.length, 1);
+
+  // Leave an extra SSE client open without cancelling it and verify bridge.close() resolves cleanly
+  const hangingSse = await fetch(`${url}/v1/events`, {
+    headers: { Authorization: `Bearer ${info.token}` },
+  });
+  assert.equal(hangingSse.status, 200);
+
+  sseAbort.abort();
+  await bridge.close();
+});
+
+test("MCP swarm tools work via tools/call and propagate HTTP errors", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "opensky-mcp-swarm-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const safetyGate = createSafetyGate();
+  const bridge = createBridge({
+    port: 0,
+    tokenPath: path.join(dir, "bridge-token"),
+    safetyGate,
+  });
+  const info = await bridge.listen();
+  t.after(() => bridge.close());
+
+  const client = createBridgeClient({
+    port: info.port,
+    token: info.token,
+    agentName: "LeadBot",
+    agentRole: "planner",
+  });
+  await client.register();
+  const mcp = createMcpServer({ client });
+
+  const callTool = async (name, args = {}) =>
+    mcp.handleMessage({
+      jsonrpc: "2.0",
+      id: Math.random(),
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+
+  // opensky_swarm_plan
+  const planReply = await callTool("opensky_swarm_plan", {
+    goal: "build a building",
+    subtasks: [
+      { id: "p", title: "Plan", role: "planner" },
+      { id: "m", title: "Model", dependsOn: ["p"] },
+    ],
+  });
+  assert.equal(planReply.result.isError, undefined);
+  const planData = JSON.parse(planReply.result.content[0].text);
+  assert.equal(planData.tasks[0].assignee, client.agentId);
+
+  // opensky_swarm_tasks
+  const tasksReply = await callTool("opensky_swarm_tasks", {
+    goalId: planData.goalId,
+  });
+  assert.equal(JSON.parse(tasksReply.result.content[0].text).tasks.length, 2);
+
+  // opensky_set_state & opensky_get_state
+  const setReply = await callTool("opensky_set_state", {
+    key: "blender.file",
+    value: "/tmp/building.blend",
+    expectedVersion: 0,
+  });
+  assert.equal(JSON.parse(setReply.result.content[0].text).version, 1);
+
+  const getReply = await callTool("opensky_get_state", {
+    key: "blender.file",
+  });
+  assert.equal(
+    JSON.parse(getReply.result.content[0].text).value,
+    "/tmp/building.blend",
+  );
+
+  // opensky_swarm_claim & opensky_swarm_complete
+  const claimReply = await callTool("opensky_swarm_claim", {
+    taskId: planData.tasks[0].taskId,
+  });
+  assert.equal(
+    JSON.parse(claimReply.result.content[0].text).task.status,
+    "in_progress",
+  );
+
+  const compReply = await callTool("opensky_swarm_complete", {
+    taskId: planData.tasks[0].taskId,
+    result: { ready: true },
+    nextMessage: "Plan completed",
+  });
+  const compData = JSON.parse(compReply.result.content[0].text);
+  assert.equal(compData.unlocked.length, 1);
+
+  // opensky_send_message & opensky_read_messages
+  const sendReply = await callTool("opensky_send_message", {
+    channel: "handoff",
+    text: "Extra details",
+  });
+  assert.equal(
+    JSON.parse(sendReply.result.content[0].text).message.from,
+    client.agentId,
+  );
+
+  const readReply = await callTool("opensky_read_messages", {
+    channel: "handoff",
+  });
+  const readData = JSON.parse(readReply.result.content[0].text);
+  assert.equal(readData.messages.length, 2);
+
+  // Error propagation (404 / 409)
+  const errReply = await callTool("opensky_get_state", { key: "nonexistent" });
+  assert.equal(errReply.result.isError, true);
+  assert.match(errReply.result.content[0].text, /not found/i);
 });

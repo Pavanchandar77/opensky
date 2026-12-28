@@ -152,6 +152,177 @@ const TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: "opensky_swarm_plan",
+    description:
+      "Create a coordinated multi-agent task plan for a goal, with automatic dependency wiring and role-based assignment.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Overall goal description." },
+        subtasks: {
+          type: "array",
+          description: "Optional explicit list of subtasks with dependencies.",
+          items: { type: "object" },
+        },
+        autoAssign: {
+          type: "boolean",
+          description:
+            "Automatically assign subtasks to matching registered agents (default true).",
+        },
+      },
+      required: ["goal"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opensky_swarm_tasks",
+    description:
+      "List swarm tasks and goal summaries, optionally filtered by goalId, assignee, role, or status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goalId: { type: "string" },
+        assignee: { type: "string" },
+        role: { type: "string" },
+        status: {
+          type: "string",
+          enum: [
+            "pending",
+            "ready",
+            "in_progress",
+            "done",
+            "failed",
+            "cancelled",
+          ],
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opensky_swarm_claim",
+    description: "Atomically claim a ready swarm task for execution.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        taskId: { type: "string", description: "Task ID to claim." },
+        agentId: {
+          type: "string",
+          description:
+            "Optional agent ID claiming the task (defaults to this MCP agent).",
+        },
+      },
+      required: ["taskId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opensky_swarm_complete",
+    description:
+      "Mark an in-progress swarm task done, unlock dependent tasks, and optionally post a handoff message.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        taskId: { type: "string", description: "Task ID to complete." },
+        agentId: {
+          type: "string",
+          description:
+            "Optional agent ID completing the task (defaults to this MCP agent).",
+        },
+        result: { description: "Optional structured task result." },
+        artifacts: {
+          type: "array",
+          description: "Optional list of produced artifacts.",
+        },
+        nextMessage: {
+          description:
+            "Optional handoff message string or { to, channel, text, data } object.",
+        },
+      },
+      required: ["taskId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opensky_send_message",
+    description: "Post a direct or broadcast message to the swarm message bus.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: {
+          type: "string",
+          description:
+            "Target agent ID or name; omit or '*' to broadcast to all agents.",
+        },
+        channel: { type: "string", description: "Message channel name." },
+        text: { type: "string", description: "Message text." },
+        data: { description: "Optional structured JSON payload." },
+        replyTo: {
+          type: "number",
+          description: "Optional sequence number of message being replied to.",
+        },
+      },
+      required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opensky_read_messages",
+    description:
+      "Read messages from the swarm message bus filtered by recipient, cursor seq, channel, or limit.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        for: {
+          type: "string",
+          description:
+            "Recipient agent ID or name (returns broadcasts and direct messages to that agent).",
+        },
+        since: {
+          type: "number",
+          description: "Only return messages with seq > since.",
+        },
+        channel: { type: "string" },
+        limit: { type: "number" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opensky_get_state",
+    description:
+      "Read a single shared blackboard key or the entire blackboard state.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: {
+          type: "string",
+          description: "Optional state key; omit to return all keys.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "opensky_set_state",
+    description:
+      "Write a value to the shared swarm blackboard with optional optimistic concurrency check (expectedVersion).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: "Blackboard key." },
+        value: { description: "JSON value to store." },
+        expectedVersion: {
+          type: "number",
+          description:
+            "Optional expected current version (0 for new key) for optimistic locking.",
+        },
+      },
+      required: ["key", "value"],
+      additionalProperties: false,
+    },
+  },
 ]);
 
 function candidateTokenPaths({
@@ -232,6 +403,17 @@ function createBridgeClient(options = {}) {
     typeof (options.agentRole ?? env.OPENSKY_AGENT_ROLE) === "string"
       ? (options.agentRole ?? env.OPENSKY_AGENT_ROLE).trim()
       : "";
+  const rawCapabilities =
+    options.agentCapabilities ?? env.OPENSKY_AGENT_CAPABILITIES;
+  const agentCapabilities =
+    typeof rawCapabilities === "string"
+      ? rawCapabilities
+          .split(",")
+          .map((cap) => cap.trim())
+          .filter(Boolean)
+      : Array.isArray(rawCapabilities)
+        ? rawCapabilities
+        : undefined;
   const agentColor =
     typeof (options.agentColor ?? env.OPENSKY_AGENT_COLOR) === "string" &&
     (options.agentColor ?? env.OPENSKY_AGENT_COLOR).trim()
@@ -281,6 +463,9 @@ function createBridgeClient(options = {}) {
       const payload = {
         name: overrides.name ?? agentName,
         role: overrides.role ?? agentRole,
+        ...((overrides.capabilities ?? agentCapabilities)?.length
+          ? { capabilities: overrides.capabilities ?? agentCapabilities }
+          : {}),
         ...((overrides.color ?? agentColor)
           ? { color: overrides.color ?? agentColor }
           : {}),
@@ -345,6 +530,77 @@ function createBridgeClient(options = {}) {
       const targetId = opts.agentId || (await ensureRegistered());
       return call("POST", "/v1/lease/release", { agentId: targetId });
     },
+    swarmPlan: (opts = {}) => call("POST", "/v1/swarm/plan", opts),
+    swarmTasks: (filters = {}) => {
+      const params = new URLSearchParams();
+      if (filters.goalId) params.set("goalId", filters.goalId);
+      if (filters.assignee) params.set("assignee", filters.assignee);
+      if (filters.role) params.set("role", filters.role);
+      if (filters.status) params.set("status", filters.status);
+      const qs = params.toString();
+      return call("GET", `/v1/swarm/tasks${qs ? `?${qs}` : ""}`);
+    },
+    swarmClaim: async (opts = {}) => {
+      const targetId = opts.agentId || (await ensureRegistered());
+      return call(
+        "POST",
+        `/v1/swarm/tasks/${encodeURIComponent(opts.taskId ?? "")}/claim`,
+        { agentId: targetId },
+      );
+    },
+    swarmComplete: async (opts = {}) => {
+      const targetId = opts.agentId || (await ensureRegistered());
+      return call(
+        "POST",
+        `/v1/swarm/tasks/${encodeURIComponent(opts.taskId ?? "")}/complete`,
+        {
+          agentId: targetId,
+          ...(opts.result !== undefined ? { result: opts.result } : {}),
+          ...(opts.artifacts !== undefined
+            ? { artifacts: opts.artifacts }
+            : {}),
+          ...(opts.nextMessage !== undefined
+            ? { nextMessage: opts.nextMessage }
+            : {}),
+        },
+      );
+    },
+    swarmFail: async (opts = {}) => {
+      const targetId = opts.agentId || (await ensureRegistered());
+      return call(
+        "POST",
+        `/v1/swarm/tasks/${encodeURIComponent(opts.taskId ?? "")}/fail`,
+        {
+          agentId: targetId,
+          ...(opts.error !== undefined ? { error: opts.error } : {}),
+        },
+      );
+    },
+    sendMessage: (opts = {}) => call("POST", "/v1/messages", opts),
+    readMessages: (filters = {}) => {
+      const params = new URLSearchParams();
+      if (filters.for) params.set("for", filters.for);
+      if (filters.since !== undefined)
+        params.set("since", String(filters.since));
+      if (filters.channel) params.set("channel", filters.channel);
+      if (filters.limit !== undefined)
+        params.set("limit", String(filters.limit));
+      const qs = params.toString();
+      return call("GET", `/v1/messages${qs ? `?${qs}` : ""}`);
+    },
+    getState: (key) => {
+      const qs = key ? `?key=${encodeURIComponent(key)}` : "";
+      return call("GET", `/v1/state${qs}`);
+    },
+    setState: (opts = {}) =>
+      call("POST", "/v1/state", {
+        key: opts.key,
+        value: opts.value,
+        ...(opts.expectedVersion !== undefined
+          ? { expectedVersion: opts.expectedVersion }
+          : {}),
+        ...(opts.updatedBy !== undefined ? { updatedBy: opts.updatedBy } : {}),
+      }),
   };
 }
 
@@ -416,6 +672,38 @@ function createMcpServer({ client } = {}) {
       }
       case "opensky_release_lease": {
         const data = await bridgeClient.releaseLease(args);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_swarm_plan": {
+        const data = await bridgeClient.swarmPlan(args);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_swarm_tasks": {
+        const data = await bridgeClient.swarmTasks(args);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_swarm_claim": {
+        const data = await bridgeClient.swarmClaim(args);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_swarm_complete": {
+        const data = await bridgeClient.swarmComplete(args);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_send_message": {
+        const data = await bridgeClient.sendMessage(args);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_read_messages": {
+        const data = await bridgeClient.readMessages(args);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_get_state": {
+        const data = await bridgeClient.getState(args.key);
+        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      case "opensky_set_state": {
+        const data = await bridgeClient.setState(args);
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
       }
       default:

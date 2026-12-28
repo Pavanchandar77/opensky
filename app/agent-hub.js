@@ -22,6 +22,7 @@ function copyAgent(agent) {
     name: agent.name,
     role: agent.role,
     color: agent.color,
+    capabilities: [...(agent.capabilities || [])],
     priority: agent.priority,
     registeredAt: agent.registeredAt,
     lastSeenAt: agent.lastSeenAt,
@@ -65,6 +66,30 @@ function createAgentHub(options = {}) {
   let leaseTimer = null;
   let queueSeq = 0;
   let colorSeq = 0;
+  const listeners = new Set();
+
+  function emitLeaseChanged(reason) {
+    if (listeners.size === 0) return;
+    const event = {
+      type: "lease:changed",
+      activeLease: activeLease ? copyLease(activeLease) : null,
+      queueDepth: queue.length,
+      reason,
+    };
+    for (const listener of [...listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Lease listeners must not interrupt hub operations.
+      }
+    }
+  }
+
+  function subscribe(listener) {
+    if (typeof listener !== "function") return () => {};
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
 
   function pickColor() {
     const used = new Set();
@@ -145,6 +170,7 @@ function createAgentHub(options = {}) {
       }
       activeLease = null;
       leaseTimer = null;
+      emitLeaseChanged("expiry");
       wakeNext();
     }, ttlMs);
     leaseTimer.unref?.();
@@ -190,6 +216,7 @@ function createAgentHub(options = {}) {
     } else {
       scheduleTurnRenewal(leaseId, ttlMs);
     }
+    emitLeaseChanged("grant");
     return copyLease(activeLease);
   }
 
@@ -217,6 +244,7 @@ function createAgentHub(options = {}) {
     ) {
       clearLeaseTimer();
       activeLease = null;
+      emitLeaseChanged("expiry");
       wakeNext();
     }
   }
@@ -282,7 +310,7 @@ function createAgentHub(options = {}) {
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw makeError("Expected an agent registration object.", 400);
     }
-    const { name, role, color, priority, agentId } = input;
+    const { name, role, color, priority, agentId, capabilities } = input;
     if (agentId != null && typeof agentId !== "string") {
       throw makeError("agentId must be a string.", 400);
     }
@@ -302,6 +330,22 @@ function createAgentHub(options = {}) {
       throw makeError("priority must be a finite number.", 400);
     }
 
+    let cleanCapabilities;
+    if (capabilities != null) {
+      const list =
+        typeof capabilities === "string"
+          ? capabilities.split(",")
+          : capabilities;
+      if (!Array.isArray(list) || list.some((cap) => typeof cap !== "string")) {
+        throw makeError(
+          "capabilities must be an array of strings or a comma-separated string.",
+          400,
+        );
+      }
+      cleanCapabilities = [
+        ...new Set(list.map((cap) => cap.trim()).filter(Boolean)),
+      ];
+    }
     const cleanId = typeof agentId === "string" ? agentId.trim() : "";
     const cleanName = typeof name === "string" ? name.trim() : "";
     const cleanRole = typeof role === "string" ? role.trim() : undefined;
@@ -318,6 +362,8 @@ function createAgentHub(options = {}) {
       existing.lastSeenAt = timestamp;
       if (cleanName) existing.name = cleanName;
       if (cleanRole !== undefined) existing.role = cleanRole;
+      if (cleanCapabilities !== undefined)
+        existing.capabilities = cleanCapabilities;
       if (cleanColor !== undefined) existing.color = cleanColor;
       if (priority != null) existing.priority = priority;
       if (activeLease && activeLease.agentId === existing.agentId) {
@@ -332,6 +378,7 @@ function createAgentHub(options = {}) {
       agentId: id,
       name: cleanName || id,
       role: cleanRole ?? "",
+      capabilities: cleanCapabilities ?? [],
       color: cleanColor || pickColor(),
       priority: priority ?? 0,
       registeredAt: timestamp,
@@ -360,6 +407,7 @@ function createAgentHub(options = {}) {
     if (activeLease && activeLease.agentId === id) {
       clearLeaseTimer();
       activeLease = null;
+      emitLeaseChanged("unregister");
       wakeNext();
     }
 
@@ -503,6 +551,7 @@ function createAgentHub(options = {}) {
     clearLeaseTimer();
     activeLease = null;
     touchAgent(id);
+    emitLeaseChanged("release");
     const wokenAgentId = wakeNext();
     return { released: true, wokenAgentId };
   }
@@ -576,6 +625,10 @@ function createAgentHub(options = {}) {
       entry.reject(makeError(reason, 409, { aborted: true }));
     }
 
+    if (hadActiveLease) {
+      emitLeaseChanged("drain");
+    }
+
     return { hadActiveLease, drainedCount: drained.length };
   }
 
@@ -595,6 +648,7 @@ function createAgentHub(options = {}) {
     acquireTurn,
     drain,
     destroy,
+    subscribe,
   };
 }
 

@@ -23,7 +23,7 @@ If `OPENSKY_USER_DATA` is set, the MCP client also checks `$OPENSKY_USER_DATA/br
 
 ### Multi-Agent Registry & GUI Lease Queue
 
-- `POST /v1/agents/register` — register or refresh an agent (`{ name, role, color, priority, agentId }`). Assigns a unique `agentId`, a distinct default palette color if omitted, `registeredAt`, and `lastSeenAt`. Re-registering the same `name` or `agentId` updates `lastSeenAt` without creating duplicates.
+- `POST /v1/agents/register` — register or refresh an agent (`{ name, role, capabilities, color, priority, agentId }`; `capabilities` is an optional list of skill tags, or a comma-separated string, used by swarm auto-assignment). Assigns a unique `agentId`, a distinct default palette color if omitted, `registeredAt`, and `lastSeenAt`. Re-registering the same `name` or `agentId` updates `lastSeenAt` without creating duplicates.
 - `GET /v1/agents` — list `{ agents, activeLease, queueDepth, queue }`.
 - `DELETE /v1/agents/:id` — unregister an agent, release its GUI lease if held, and reject any queued waiters for that agent.
 - `POST /v1/agents/:id/heartbeat` — update `lastSeenAt` for a registered agent.
@@ -39,13 +39,31 @@ Both `/v1/task` and `/v1/steps` read `agentId` from the `X-Opensky-Agent` header
 
 ### Human Always Wins
 
-`POST /v1/stop`, double-`Esc`, or physical mouse takeover on Opensky's safety gate immediately revokes the active GUI lease and drains all queued bots with a `409` `"Paused — you took over..."` or `"Stopped"` error.
+`POST /v1/stop`, double-`Esc`, or physical mouse takeover on Opensky's safety gate immediately revokes the active GUI lease, drains all queued bots with a `409` `"Paused — you took over..."` or `"Stopped"` error, cancels all active/pending/ready swarm tasks, and emits `swarm:halted` on `GET /v1/events`.
+
+### Swarm Coordination (Task Board, Message Bus, Blackboard, SSE)
+
+- `POST /v1/swarm/plan` — create a goal and DAG of subtasks (`{ goal, subtasks?, autoAssign? }`). Subtasks may specify `{ id, title, role, assignee, dependsOn, payload }`. When `subtasks` is omitted, a deterministic splitter breaks multi-clause goals into sequential subtasks or creates a single `"planner"` subtask. Auto-assigns unmatched tasks by role/title synonyms with load balancing across registered agents.
+- `GET /v1/swarm/tasks` — list `{ tasks, goals }` filtered by optional query params `goalId`, `assignee`, `role`, or `status`.
+- `POST /v1/swarm/tasks/:taskId/claim` — atomically claim a `ready` task (`{ agentId }` or `X-Opensky-Agent`). Returns `409` if blocked, already claimed, or assigned to another agent.
+- `POST /v1/swarm/tasks/:taskId/complete` — mark an `in_progress` task `done` (`{ agentId?, result?, artifacts?, nextMessage? }`), unlock dependent tasks (`pending` → `ready`), and optionally post a handoff message.
+- `POST /v1/swarm/tasks/:taskId/fail` — mark an `in_progress` task `failed` (`{ agentId?, error }`) and broadcast an alert on channel `"alerts"`.
+- `POST /v1/messages` — post a direct (`to` = agent ID or name) or broadcast (`to` omitted / `"*"`) message (`{ from?, to?, channel?, text, data?, replyTo? }`).
+- `GET /v1/messages` — read messages from the bounded ring buffer (`?for=&since=&channel=&limit=`), returning `{ messages, lastSeq }`.
+- `GET /v1/state` — read a single blackboard key (`?key=...`, `404` if missing) or `{ state }` for all keys.
+- `PUT /v1/state/:key` and `POST /v1/state` — write a blackboard entry (`{ key?, value, expectedVersion?, updatedBy? }`) with optimistic concurrency (`409` with `currentVersion` on mismatch).
+- `GET /v1/events` — Server-Sent Events stream (`?agentId=&since=` or `Last-Event-ID`). Emits `task:created`, `task:ready`, `task:claimed`, `task:completed`, `task:failed`, `message`, `state:updated`, `lease:changed`, and `swarm:halted`. When `agentId` is specified, direct `message` events are filtered to broadcasts and messages addressed to that agent.
+
+```bash
+curl -N -H "Authorization: Bearer $OPENSKY_BRIDGE_TOKEN" \
+  "http://127.0.0.1:38417/v1/events?agentId=Modeler"
+```
 
 ## MCP Client Setup
 
 Run the stdio MCP bridge (`npm run mcp`, passing `--silent` so npm output does not mix with JSON-RPC on stdout). Each MCP client auto-registers on startup using `OPENSKY_AGENT_NAME` (default `"mcp-agent"`) and `OPENSKY_AGENT_ROLE`, sends `X-Opensky-Agent: <agentId>` on every HTTP call, and unregisters on exit (`SIGINT`, `SIGTERM`, or `stdin` close).
 
-Available MCP tools: `opensky_status`, `opensky_screenshot`, `opensky_run_task`, `opensky_execute_steps`, `opensky_annotate`, `opensky_stop`, `opensky_list_agents`, `opensky_acquire_lease`, and `opensky_release_lease`.
+Available MCP tools: `opensky_status`, `opensky_screenshot`, `opensky_run_task`, `opensky_execute_steps`, `opensky_annotate`, `opensky_stop`, `opensky_list_agents`, `opensky_acquire_lease`, `opensky_release_lease`, `opensky_swarm_plan`, `opensky_swarm_tasks`, `opensky_swarm_claim`, `opensky_swarm_complete`, `opensky_send_message`, `opensky_read_messages`, `opensky_get_state`, and `opensky_set_state`.
 
 ### Connecting Multiple Bots
 
@@ -76,3 +94,38 @@ Give each bot its own `OPENSKY_AGENT_NAME` (and optional `OPENSKY_AGENT_ROLE` / 
   }
 } }
 ```
+
+### Multi-Agent Swarm Workflow Example (3D Building)
+
+1. A coordinator (`role: "planner"`) posts a DAG plan with `opensky_swarm_plan` (`POST /v1/swarm/plan`). Registered agents with roles `"planner"`, `"modeling"`, `"materials"`, and `"qa"` are auto-assigned:
+
+```json
+{
+  "goal": "build a building",
+  "subtasks": [
+    { "id": "plan", "title": "Plan building layout", "role": "planner" },
+    {
+      "id": "model",
+      "title": "Model the building geometry",
+      "role": "modeling",
+      "dependsOn": ["plan"]
+    },
+    {
+      "id": "materials",
+      "title": "Apply materials and lighting",
+      "role": "materials",
+      "dependsOn": ["model"]
+    },
+    {
+      "id": "qa",
+      "title": "Review the building",
+      "role": "qa",
+      "dependsOn": ["materials"]
+    }
+  ]
+}
+```
+
+2. The planner claims `"plan"` (`opensky_swarm_claim`), writes shared layout dimensions to the blackboard (`opensky_set_state` with `key: "building.dimensions"`), and completes the task with a `nextMessage` handoff (`"Layout ready for modeling"`), unlocking `"model"`.
+3. The modeling bot polls `opensky_read_messages` (`since=<seq>`) or listens on `GET /v1/events`, reads `building.dimensions` via `opensky_get_state`, claims `"model"`, acquires the GUI lease (`opensky_acquire_lease`) only while interacting with the Blender viewport, saves `blender.file` to shared state, releases the lease (`opensky_release_lease`), and completes `"model"` with a handoff message.
+4. The materials and QA bots follow the same claim → read state → lease-for-GUI → release → complete cycle until all tasks are `done`. Double-`Esc`, physical mouse takeover, or `POST /v1/stop` immediately cancels any remaining tasks and broadcasts `swarm:halted`.
