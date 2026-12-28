@@ -211,10 +211,12 @@ function saveConfig(config, prefs, storage, env = process.env) {
         : !!config.localVoice,
     speed:
       id === "chatgpt"
-        ? ["priority", "ultrafast"].includes(prefs.speed)
+        ? ["priority", "ultrafast", "turbo"].includes(prefs.speed)
           ? prefs.speed
           : ""
-        : config.speed,
+        : ["", "turbo"].includes(prefs.speed)
+          ? prefs.speed
+          : config.speed,
     language: languageCode(prefs.language ?? config.language),
     preferences: prefs.preferences.slice(0, 3000),
     onboarded: true,

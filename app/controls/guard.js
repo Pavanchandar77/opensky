@@ -262,6 +262,7 @@ class Guard {
     this.capture = null;
     // A numbered selection spans two commands and needs the original AX references.
     if (!keepAccess) this.access.close(options);
+    if (options?.keepWarm === false) this.lastControls = null;
     this.observation = this.retry = this.cached = this.attempt = null;
     this.retryPoint = null;
     this.stalled = [];
@@ -392,6 +393,7 @@ class Guard {
     return snapshot.then((s) => {
       const items = bounds ? controlMap(s, bounds, named) : [];
       if (at) for (const item of items) item.target.at = at;
+      if (!at && items.length) this.lastControls = items;
       return items;
     });
   }

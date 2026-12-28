@@ -1,6 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { Groq, groqModels, transcribeWithGroq } = require("../app/groq");
+const {
+  Groq,
+  groqModels,
+  transcribeWithGroq,
+  createVoiceTranscriber,
+} = require("../app/groq");
+const { Vercel } = require("../app/vercel");
 const { checkKey } = require("../app/connections");
 const { recognize, services, browsable } = require("../app/ai");
 const {
@@ -191,4 +197,146 @@ test("Groq key recognition, config persistence, env fallback, and checkKey wirin
     assert.equal(init.headers.Authorization, "Bearer gsk_test");
     return new Response("{}", { status: 200 });
   });
+});
+
+test("createVoiceTranscriber routes through Groq and falls back to local Whisper", async () => {
+  const calls = [];
+  const transcriber = createVoiceTranscriber({
+    groqKey: "gsk_voice_123",
+    groqVoice: true,
+    language: "en",
+    localTranscribe: async () => {
+      calls.push("local");
+      return "from local whisper";
+    },
+    request: async (url, init) => {
+      calls.push("groq");
+      assert.equal(url, base + "/audio/transcriptions");
+      assert.equal(init.body.get("model"), "whisper-large-v3-turbo");
+      return json({ text: "  scroll down  " });
+    },
+  });
+  assert.equal(await transcriber(Buffer.from("audio")), "scroll down");
+  assert.deepEqual(calls, ["groq"]);
+
+  // Falls back automatically on Groq rate limit / network error
+  calls.length = 0;
+  const fallbackOnError = createVoiceTranscriber({
+    groqKey: "gsk_voice_123",
+    localTranscribe: async () => {
+      calls.push("local");
+      return "local fallback result";
+    },
+    request: async () => {
+      calls.push("groq");
+      return { ok: false, status: 429 };
+    },
+  });
+  assert.equal(
+    await fallbackOnError(Buffer.from("audio")),
+    "local fallback result",
+  );
+  assert.deepEqual(calls, ["groq", "local"]);
+
+  // Falls back immediately when groqKey is missing or groqVoice is false
+  calls.length = 0;
+  const disabled = createVoiceTranscriber({
+    groqKey: "gsk_voice_123",
+    groqVoice: false,
+    localTranscribe: async () => {
+      calls.push("local");
+      return "local only";
+    },
+    request: () => assert.fail("Groq must not be called when groqVoice=false"),
+  });
+  assert.equal(await disabled(Buffer.from("audio")), "local only");
+  assert.deepEqual(calls, ["local"]);
+
+  const noKey = createVoiceTranscriber({
+    groqKey: "",
+    localTranscribe: async () => "local no key",
+  });
+  assert.equal(await noKey(Buffer.from("audio")), "local no key");
+
+  // Respects AbortSignal cancellation instead of falling back
+  const aborted = new AbortController();
+  aborted.abort();
+  const aborting = createVoiceTranscriber({
+    groqKey: "gsk_voice_123",
+    localTranscribe: () => assert.fail("Should not fall back on abort"),
+    request: async (_url, init) => {
+      const err = Error("Aborted");
+      err.name = "AbortError";
+      assert.equal(init.signal.aborted, true);
+      throw err;
+    },
+  });
+  await assert.rejects(
+    aborting(Buffer.from("audio"), aborted.signal),
+    /Aborted/,
+  );
+});
+
+test("Groq.voiceReady and WhisperGateway resolve immediately with a Groq key and fall back without one", async () => {
+  const groqWithKey = new Groq(
+    "gsk_live_key",
+    {
+      model: defaults.groq,
+      preferences: "",
+      arm() {},
+      cancel() {},
+      status() {},
+      frame: async () => "data:image/jpeg;base64,AA==",
+      act: assert.fail,
+      error: assert.fail,
+      done: assert.fail,
+    },
+    () => assert.fail("voiceReady must not probe local whisper-server"),
+  );
+  await groqWithKey.voiceReady();
+
+  let whisperProbed = false;
+  const groqDisabled = new Groq(
+    "gsk_live_key",
+    {
+      model: defaults.groq,
+      groqVoice: false,
+      preferences: "",
+      arm() {},
+      cancel() {},
+      status() {},
+      frame: async () => "data:image/jpeg;base64,AA==",
+      act: assert.fail,
+      error: assert.fail,
+      done: assert.fail,
+    },
+    async (url) => {
+      if (url.endsWith("/health")) {
+        whisperProbed = true;
+        return json({ status: "ok" });
+      }
+      throw Error("Unexpected URL: " + url);
+    },
+  );
+  await groqDisabled.voiceReady();
+  assert.equal(whisperProbed, true);
+
+  // WhisperGateway (e.g. Vercel) also starts voice immediately when groqKey is set
+  const vercelWithGroqVoice = new Vercel(
+    "vck_test_key",
+    {
+      model: defaults.vercel,
+      groqKey: "gsk_voice_key",
+      preferences: "",
+      arm() {},
+      cancel() {},
+      status() {},
+      frame: async () => "data:image/jpeg;base64,AA==",
+      act: assert.fail,
+      error: assert.fail,
+      done: assert.fail,
+    },
+    () => assert.fail("voiceReady must not probe local whisper-server"),
+  );
+  await vercelWithGroqVoice.voiceReady();
 });

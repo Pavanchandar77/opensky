@@ -419,6 +419,12 @@ class LocalCommands {
     if (step.action === "scroll" && step.dy)
       this.previous = { at: this.now(), direction: Math.sign(step.dy) };
   }
+  fast(input, options = {}) {
+    return routeFastPath(input, options);
+  }
+}
+function routeFastPath(input, options) {
+  return require("./fast-path").routeFastPath(input, options);
 }
 const actions = [
   "open",
@@ -770,6 +776,8 @@ module.exports = {
   LocalCommands,
   programs,
   folders,
+  appName,
+  routeFastPath,
   InvalidPlan,
   InvalidPosition,
   InvalidStepCount,

@@ -1,4 +1,6 @@
 const { WhisperGateway } = require("./vercel");
+const { complete } = require("./complete");
+const { ready, transcribe } = require("./local-services");
 const { validModel, hasCapability } = require("./providers");
 
 const base = "https://api.groq.com/openai/v1";
@@ -82,12 +84,75 @@ async function transcribeWithGroq(
   return typeof data?.text === "string" ? data.text.trim() : "";
 }
 
+/**
+ * Create a voice transcriber that uses Groq whisper-large-v3-turbo when a Groq
+ * key is configured and automatically falls back to local Whisper on error or
+ * missing key.
+ */
+function createVoiceTranscriber({
+  groqKey,
+  groqVoice,
+  language,
+  localTranscribe,
+  request = fetch,
+} = {}) {
+  const useGroq = Boolean(groqKey) && groqVoice !== false;
+  return async (audio, signal, clip) => {
+    if (useGroq) {
+      try {
+        return await transcribeWithGroq(audio, groqKey, {
+          signal,
+          language: clip?.language || language,
+          request,
+        });
+      } catch (error) {
+        if (signal?.aborted || error?.name === "AbortError") throw error;
+        if (typeof localTranscribe === "function") {
+          return await localTranscribe(audio, signal, clip);
+        }
+        throw error;
+      }
+    }
+    if (typeof localTranscribe === "function") {
+      return await localTranscribe(audio, signal, clip);
+    }
+    throw Error("Check your Groq API key.");
+  };
+}
+
 class Groq extends WhisperGateway {
   static stream = true;
   static label = "Groq";
   static endpoint = base + "/chat/completions";
   static transcriptionEndpoint = base + "/audio/transcriptions";
   static whisperModel = "whisper-large-v3-turbo";
+
+  constructor(key, options, request) {
+    super(key, { ...options, groqKey: options?.groqKey ?? key }, request);
+    const localTranscribe = (audio, signal, clip) =>
+      transcribe(audio, this.request, signal, this.language, this.tr, clip);
+    this.speech.useLocalTranscription(
+      createVoiceTranscriber({
+        groqKey: this.groqKey,
+        groqVoice: this.groqVoice,
+        language: this.language,
+        localTranscribe,
+        request: this.request,
+      }),
+      this.partial && ((text) => this.partial(text)),
+      (text) => complete(text, this.shortcuts, this.language),
+    );
+  }
+
+  voiceReady() {
+    if (this.groqKey && this.groqVoice !== false) return Promise.resolve();
+    return ready("whisper", this.request);
+  }
 }
 
-module.exports = { Groq, groqModels, transcribeWithGroq };
+module.exports = {
+  Groq,
+  groqModels,
+  transcribeWithGroq,
+  createVoiceTranscriber,
+};

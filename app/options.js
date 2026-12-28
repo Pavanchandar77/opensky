@@ -13,7 +13,7 @@ const options = {
   oneWindow: flag,
   automaticUpdates: flag,
   reviewMode: (value) => ["matters", "all", "never"].includes(value),
-  speed: (value) => ["", "priority", "ultrafast"].includes(value),
+  speed: (value) => ["", "priority", "ultrafast", "turbo"].includes(value),
   pointerMode: (value) => value === pointerMode(value),
   language: (value) =>
     typeof value === "string" && languageCode(value) === value,

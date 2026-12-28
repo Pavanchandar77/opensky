@@ -58,6 +58,13 @@ const {
   whisperLanguage,
 } = require("./languages");
 const { LocalCommands, folders, programs, validate } = require("./commands");
+const { routeFastPath } = require("./fast-path");
+const {
+  createFrameCache,
+  settleTiming,
+  encodeFastFrame,
+} = require("./frame-diff");
+const { createBridge, DEFAULT_BRIDGE_PORT } = require("./bridge");
 const { saveFile } = require("./save-file");
 const { windowsApps, openWindowsApp } = require("./windows-apps");
 const Live = require("./realtime");
@@ -2311,7 +2318,11 @@ async function captureMedia(kind, arg) {
 }
 function part(img, kind, arg) {
   if (kind === "zoom") return compositorDetail(img, arg);
-  if (kind !== "crop") return jpeg(img);
+  if (kind !== "crop") {
+    return config.speed === "turbo" || config.speed === "ultrafast"
+      ? encodeFastFrame(img, { speed: config.speed })
+      : jpeg(img);
+  }
   const { width, height } = img.getSize();
   return img
     .crop({
@@ -3170,11 +3181,15 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
           safetyGate.recordSyntheticMove(await safeCursor());
           safetyGate.beginSyntheticMove();
           try {
+            const timing = settleTiming(config.speed);
             await pointer.borrow(
               at,
               before.verify ?? check,
               send,
-              windows && a === "scroll" ? wheelRest : undefined,
+              windows && a === "scroll"
+                ? timing.wheelRestMs
+                : timing.pointerRestMs,
+              timing.pointerAfterMs,
             );
           } finally {
             safetyGate.endSyntheticMove(await safeCursor());
@@ -3375,7 +3390,10 @@ async function execute(steps, localOnly, resolveStep, checkCapture, progress) {
         // On X11, Opensky's own keys count as use too.
         hand.at = performance.now();
       }
-      if (!localOnly) await delay(config.slow ? 250 : 55);
+      if (!localOnly)
+        await delay(
+          config.slow ? 250 : settleTiming(config.speed).postActionMs,
+        );
       // Outcome verification only inspects screenshots after the step finished.
       safetyGate.stopExecution();
       await verify();
@@ -3444,6 +3462,8 @@ function connect() {
     custom: CustomGateway,
   }[mode];
   let settled;
+  const frameCache = createFrameCache();
+  let cachedVersion;
   // Only when a request is on its way. While somebody is still talking, the
   // bar stays, with Stop in reach.
   function prepare() {
@@ -3455,7 +3475,10 @@ function connect() {
         driver.hypr && contains(bar.getBounds(), screen.getCursorScreenPoint());
       // Windows still sends pictures with the bar for a moment. Opensky would
       // take it for a change on the screen and not send the step.
-      settled = delay(named ? 200 : windows ? pictureLag : 55);
+      const timing = settleTiming(config.speed);
+      settled = delay(
+        named ? 200 : windows ? timing.pictureLag : timing.postActionMs,
+      );
       // By then the system has let go of the bar.
       redraw?.soon(30);
     }
@@ -3516,6 +3539,8 @@ function connect() {
         }
       : {}),
     speed: config.speed,
+    groqKey: readKey("groq", config, safeStorage, providerEnv),
+    groqVoice: config.groqVoice,
     selected: (model, models) => {
       chosen = model;
       heardBy(models);
@@ -3698,6 +3723,18 @@ function connect() {
         frame: await media("frame", phase),
       };
       if (version !== displayVersion) return "";
+      if (cachedVersion !== version) {
+        frameCache.reset();
+        cachedVersion = version;
+      }
+      const cachedCheck = frameCache.check(frame);
+      if (
+        (config.speed === "turbo" || config.speed === "ultrafast") &&
+        background === true &&
+        liveModels[mode] &&
+        cachedCheck.skipped
+      )
+        return "";
       if (token === epoch && (background !== true || working))
         guard.saw(frame, hands);
       if (token !== epoch || count !== reviewCount() || reviewing()) return "";
@@ -3958,6 +3995,7 @@ async function waylandCommand(event, input) {
     finish(tr(step.action === "copy_region" ? "Screenshot copied" : "Done"));
   } catch (e) {
     if (token === epoch) stop(e.message);
+    if (options?.preserveSafetyGate) throw e;
   }
 }
 // Wait until the keys that started this are up and a window has the keyboard.
@@ -4296,7 +4334,12 @@ ipcMain.on("next", (event, act, updateRequest) => {
     number,
   );
 });
-async function run(input, command) {
+function cachedControls() {
+  if (numbers.active && numbers.targets?.length && Date.now() < numbers.expires)
+    return numbers.targets;
+  return guard.lastControls || null;
+}
+async function run(input, command, options) {
   if (desktopCommand(input))
     return end("note", tr("Type computer commands in the bar."));
   if (windowOnly.active && !windowOnly.pin) {
@@ -4306,11 +4349,21 @@ async function run(input, command) {
   if (browserCommand(input))
     return end("note", tr("Type browser commands in the bar."));
   acted = false;
+  const controls = cachedControls();
   if (command === undefined) numbers.clear();
-  const step =
+  const shortcutStep =
     command === undefined
       ? shortcuts.match(input, config.language)
       : { action: "numbers", command };
+  const fastStep =
+    command === undefined && !shortcutStep
+      ? routeFastPath(input, {
+          platform: process.platform,
+          controls,
+          language: config.language,
+        })
+      : null;
+  const step = shortcutStep || fastStep;
   const target = !step && pointTarget(input, config.language);
   const saved = isWorkflow(input);
   // File operations stay local on GNOME. Replay still requests sharing.
@@ -4322,7 +4375,8 @@ async function run(input, command) {
   }
   if (live) live.interrupt();
   else cancel();
-  safetyGate.beginRun();
+  if (options?.preserveSafetyGate) safetyGate.assertAllowed();
+  else safetyGate.beginRun();
   watchEscape();
   clearTimeout(idleTimer);
   const token = epoch;
@@ -4381,7 +4435,9 @@ async function run(input, command) {
       const result =
         step.action === "numbers"
           ? await navigate(step.command)
-          : await act([step], true);
+          : fastStep && step.action === "click"
+            ? await act([{ action: "click", x: step.x, y: step.y }], false)
+            : await act([step], true);
       if (token === epoch) {
         shortcuts.completed(step);
         const done = tr("Done");
@@ -4417,6 +4473,7 @@ async function run(input, command) {
     }
   } catch (e) {
     if (token === epoch) stop(e.message);
+    if (options?.preserveSafetyGate) throw e;
   }
 }
 function windowFor(file, options) {
@@ -4445,7 +4502,10 @@ function windowFor(file, options) {
   win.loadFile(path.join(__dirname, file + ".html"));
   return win;
 }
+let bridge;
 function cleanup() {
+  bridge?.close?.();
+  bridge = null;
   clearThinkingBar();
   visibility?.cancelFocus?.();
   browser.close();
@@ -4628,6 +4688,81 @@ else
     presence = new Presence({ state: presenceState, choose, tr });
     applyPresence();
     if (!waylandOnly) updates.schedule(config.automaticUpdates);
+    if (
+      !waylandOnly &&
+      config.bridge !== false &&
+      process.env.OPENSKY_BRIDGE !== "0"
+    ) {
+      const bridgeTokenPath = path.join(
+        app.getPath("userData"),
+        "bridge-token",
+      );
+      const bridgePort =
+        config.bridgePort ??
+        (process.env.OPENSKY_BRIDGE_PORT !== undefined
+          ? Number(process.env.OPENSKY_BRIDGE_PORT)
+          : DEFAULT_BRIDGE_PORT);
+      bridge = createBridge({
+        port: bridgePort,
+        tokenPath: bridgeTokenPath,
+        safetyGate,
+        getHealth: () => {
+          const gate = safetyGate.state();
+          return {
+            version: app.getVersion(),
+            provider: provider(),
+            busy: !!busy,
+            paused: !!gate.paused,
+            killed: !!gate.killed,
+            speed: config.speed || "",
+          };
+        },
+        getScreenshot: async () => {
+          const encode = (img) => {
+            const { width, height } = img.getSize();
+            const image =
+              config.speed === "turbo" || config.speed === "ultrafast"
+                ? encodeFastFrame(img, { speed: config.speed })
+                : jpeg(img);
+            return { image, width, height, mimeType: "image/jpeg" };
+          };
+          if (compositor) return encode(await capture());
+          return still()
+            .then(encode)
+            .catch(async () => {
+              const image = await media("frame");
+              const img = nativeImage.createFromDataURL(image);
+              const { width, height } = img.getSize();
+              return { image, width, height, mimeType: "image/jpeg" };
+            });
+        },
+        runTask: async (prompt) => {
+          rememberRequest(prompt);
+          await run(prompt, request.number, { preserveSafetyGate: true });
+          return { prompt };
+        },
+        executeSteps: async (steps) => {
+          const result = await act(steps, false);
+          return result || "Done";
+        },
+        onAnnotate: (annotation) => {
+          mark({ action: "annotate", ...annotation });
+        },
+        onStop: () => {
+          stop();
+        },
+      });
+      bridge
+        .listen()
+        .then((info) => {
+          console.log(
+            `Opensky bridge listening on http://127.0.0.1:${info.port} (token: ${info.tokenPath})`,
+          );
+        })
+        .catch((err) => {
+          console.warn("Opensky bridge failed to start:", err.message);
+        });
+    }
     // macOS activates the app on its first launch. That must not reveal a
     // login start; a later Dock click still opens the bar.
     app.on("activate", (_, visible) => {
@@ -4683,6 +4818,9 @@ else
       app.quit();
     });
   });
+app.on("before-quit", () => {
+  bridge?.close?.();
+});
 app.on("will-quit", () => {
   cleanup();
   globalShortcut.unregisterAll();

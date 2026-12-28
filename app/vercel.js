@@ -34,14 +34,26 @@ class WhisperGateway extends ChatCompletions {
 
   constructor(...args) {
     super(...args);
+    const localTranscribe = (audio, signal, clip) =>
+      transcribe(audio, this.request, signal, this.language, this.tr, clip);
+    const recognize =
+      this.groqKey && this.groqVoice !== false
+        ? require("./groq").createVoiceTranscriber({
+            groqKey: this.groqKey,
+            groqVoice: this.groqVoice,
+            language: this.language,
+            localTranscribe,
+            request: this.request,
+          })
+        : localTranscribe;
     this.speech.useLocalTranscription(
-      (audio, signal, clip) =>
-        transcribe(audio, this.request, signal, this.language, this.tr, clip),
+      recognize,
       this.partial && ((text) => this.partial(text)),
       (text) => complete(text, this.shortcuts, this.language),
     );
   }
   voiceReady() {
+    if (this.groqKey && this.groqVoice !== false) return Promise.resolve();
     return ready("whisper", this.request);
   }
 }
