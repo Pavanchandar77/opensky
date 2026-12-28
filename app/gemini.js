@@ -20,10 +20,16 @@ const {
   nextStep,
   spokenAgain,
 } = require("./gemini-wire");
-const { liveModels } = require("./providers");
+const { liveModels, defaults } = require("./providers");
 const { untrusted } = require("./certificates");
 const { googleLocationError } = require("./trouble");
 const { ProxiedSocket } = require("./proxy");
+const {
+  parseKeyList,
+  getPool,
+  parseRetryAfter,
+  groqFallbackAvailable,
+} = require("./key-pool");
 
 const jpeg = "data:image/jpeg;base64,";
 const frameInterval = 1000;
@@ -61,6 +67,23 @@ function openingFailure(code) {
 
 const limitReached = "Gemini Live rate limit reached. Try again shortly.";
 const stopped = "Gemini Live stopped. Try again soon.";
+
+function geminiExhaustedFallback({ groqFallback, groqKey } = {}) {
+  if (!groqFallbackAvailable({ groqFallback, groqKey })) {
+    return {
+      available: false,
+      provider: null,
+      message: limitReached,
+    };
+  }
+  return {
+    available: true,
+    provider: "groq",
+    model: defaults.groq,
+    message:
+      "All Gemini keys are rate limited. Groq is available as a fallback — switch to Groq in Settings to continue.",
+  };
+}
 // Why a conversation ended. A used-up quota comes with the same code as any
 // other failure at Google, so only the reason tells them apart.
 function ending(code, reason, model) {
@@ -147,24 +170,36 @@ class Gemini {
     this.direct = this.provider === "gemini";
     if (!liveModels[this.provider]?.includes(this.model))
       throw Error("Choose a Gemini Live model in Settings.");
+    const keys = this.direct ? parseKeyList(key) : key ? [key] : [];
+    const primaryKey = keys[0] ?? "";
     if (
-      !key ||
-      (!this.direct && !key.startsWith("sk-or-")) ||
-      (this.direct && key.startsWith("sk-"))
+      !primaryKey ||
+      (!this.direct && !primaryKey.startsWith("sk-or-")) ||
+      (this.direct && primaryKey.startsWith("sk-"))
     )
       throw Error(
         this.direct
           ? "Add a Google Gemini API key in Settings."
           : "Add an OpenRouter API key in Settings.",
       );
+    this.keys = keys;
+    this.pool = this.direct ? getPool("gemini", keys) : null;
+    this.activeKey = primaryKey;
     this.wire = (this.direct ? google : router)(
-      key,
+      primaryKey,
       this.model,
       this.preferences,
       modelTool(this),
     );
     this.rate = this.wire.rate;
     this.seen = new Set();
+  }
+  exhaustedMessage() {
+    const info = geminiExhaustedFallback({
+      groqFallback: this.groqFallback,
+      groqKey: this.groqKey,
+    });
+    return info.available ? info.message : limitReached;
   }
   async voiceReady() {
     await this.connect();
@@ -173,7 +208,41 @@ class Gemini {
     if (this.closed) return Promise.resolve();
     return (this.connection ??= this.open());
   }
-  open(retry = true) {
+  open(
+    retry = true,
+    rotationsLeft = this.pool ? Math.max(0, this.pool.size - 1) : 0,
+  ) {
+    if (this.direct && this.pool) {
+      const currentKey = this.pool.current();
+      const allCooling =
+        !currentKey ||
+        (typeof currentKey === "object" && currentKey.allCoolingDown);
+      if (
+        allCooling &&
+        (this.pool.size > 1 ||
+          groqFallbackAvailable({
+            groqFallback: this.groqFallback,
+            groqKey: this.groqKey,
+          }))
+      ) {
+        const message = this.exhaustedMessage();
+        this.disconnect();
+        return Promise.reject(Error(message));
+      }
+      const selected =
+        typeof currentKey === "string"
+          ? currentKey
+          : currentKey?.key || this.activeKey;
+      if (selected && selected !== this.activeKey) {
+        this.activeKey = selected;
+        this.wire = google(
+          selected,
+          this.model,
+          this.preferences,
+          modelTool(this),
+        );
+      }
+    }
     return new Promise((resolve, reject) => {
       const { url, headers } = this.wire;
       const ws = (this.ws = new this.Socket(url, {
@@ -247,6 +316,26 @@ class Gemini {
       ws.on("unexpected-response", (_, res) => {
         res.resume();
         if (!current()) return;
+        if (this.direct && this.pool && res.statusCode === 429) {
+          const retryAfterMs = parseRetryAfter(res.headers?.["retry-after"]);
+          const nextKey = this.pool.rotateOnRateLimit(
+            this.activeKey,
+            retryAfterMs,
+          );
+          if (nextKey && rotationsLeft > 0) {
+            this.finishConnect = null;
+            this.disconnect({ keepDeadline: true });
+            const retrying = Promise.resolve().then(() =>
+              this.closed || this.connection !== retrying
+                ? undefined
+                : this.open(retry, rotationsLeft - 1),
+            );
+            this.connection = retrying;
+            resolve(retrying);
+            return;
+          }
+          return fail(this.exhaustedMessage());
+        }
         if (retry && res.statusCode === 503) return retryHandshake();
         fail(
           {
@@ -261,11 +350,19 @@ class Gemini {
       });
       ws.on("close", (code, reason) => {
         if (!current()) return;
+        const reasonText = String(reason ?? "");
         if (this.direct && code === 1007) {
-          const message = googleLocationError(reason?.toString());
+          const message = googleLocationError(reasonText);
           if (message) return fail(this.tr?.(message) ?? message);
         }
-        fail(ending(code, String(reason ?? ""), this.model));
+        if (usedUp(reasonText) && this.direct && this.pool && this.activeKey) {
+          this.pool.markRateLimited(this.activeKey);
+          const next = this.pool.current();
+          const allCooling =
+            !next || (typeof next === "object" && next.allCoolingDown);
+          return fail(allCooling ? this.exhaustedMessage() : limitReached);
+        }
+        fail(ending(code, reasonText, this.model));
       });
       ws.on("message", (data) => {
         if (!current()) return;
@@ -275,7 +372,16 @@ class Gemini {
         } catch {
           return fail("Invalid Gemini Live message.");
         }
-        if (event.error) return fail(event.limit ? limitReached : stopped);
+        if (event.error) {
+          if (event.limit && this.direct && this.pool && this.activeKey) {
+            this.pool.markRateLimited(this.activeKey);
+            const next = this.pool.current();
+            const allCooling =
+              !next || (typeof next === "object" && next.allCoolingDown);
+            return fail(allCooling ? this.exhaustedMessage() : limitReached);
+          }
+          return fail(event.limit ? limitReached : stopped);
+        }
         if (event.setup) return setup();
         if (event.ready && !this.ready) {
           clearTimeout(this.timeout);
@@ -750,4 +856,4 @@ class Gemini {
     this.error(message);
   }
 }
-module.exports = { Gemini };
+module.exports = { Gemini, geminiExhaustedFallback };

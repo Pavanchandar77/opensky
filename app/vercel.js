@@ -4,6 +4,7 @@ const { refusal } = require("./chat-stream");
 const { ready, transcribe } = require("./local-services");
 const { normalizeBaseUrl, chatCompletionsPath } = require("./gateway-url");
 const { validModel, hasCapability } = require("./providers");
+const { parseKeyList } = require("./key-pool");
 
 const base = "https://ai-gateway.vercel.sh/v1";
 async function gatewayModels(request = fetch) {
@@ -37,7 +38,7 @@ class WhisperGateway extends ChatCompletions {
     const localTranscribe = (audio, signal, clip) =>
       transcribe(audio, this.request, signal, this.language, this.tr, clip);
     const recognize =
-      this.groqKey && this.groqVoice !== false
+      parseKeyList(this.groqKey).length > 0 && this.groqVoice !== false
         ? require("./groq").createVoiceTranscriber({
             groqKey: this.groqKey,
             groqVoice: this.groqVoice,
@@ -53,7 +54,8 @@ class WhisperGateway extends ChatCompletions {
     );
   }
   voiceReady() {
-    if (this.groqKey && this.groqVoice !== false) return Promise.resolve();
+    if (parseKeyList(this.groqKey).length > 0 && this.groqVoice !== false)
+      return Promise.resolve();
     return ready("whisper", this.request);
   }
 }

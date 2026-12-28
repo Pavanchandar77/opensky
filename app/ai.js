@@ -180,12 +180,13 @@ const chatModels = [
 
 // Happens on this computer. A key that two services share needs an answer.
 function recognize(value) {
-  const key = value.trim();
+  const raw = value.trim();
+  const key = raw.split(/[\s,;]+/).find(Boolean) || "";
   const found = services.find((s) => s.key?.test(key));
   if (found) return { service: found.name };
   if (key.startsWith("sk-") && key.length > 8)
     return { ask: ["OpenAI", "DeepSeek"] };
-  return { unknown: key.length > 8 };
+  return { unknown: raw.length > 8 };
 }
 const serviceFor = (connection) =>
   services.find((s) => s.models.some((m) => m.connection === connection));

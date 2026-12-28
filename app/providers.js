@@ -1,6 +1,7 @@
 const { languageCode } = require("./languages");
 const { localModel, studioId } = require("./local-services");
 const { normalizeBaseUrl } = require("./gateway-url");
+const { parseKeyList } = require("./key-pool");
 // “clicks” is from earlier versions. Settings no longer offers it.
 const reviewModes = ["matters", "all", "never"];
 // Earlier versions also had “clicks”, or saved no answer at all. Both ask only
@@ -58,20 +59,42 @@ const variables = {
   routerlive: "OPENROUTER_API_KEY",
   gemini: "GEMINI_API_KEY",
 };
+const pluralVariables = {
+  google: "GEMINI_API_KEYS",
+  gemini: "GEMINI_API_KEYS",
+  groq: "GROQ_API_KEYS",
+};
 // Read only the provider settings we use. Keep credentials out of the
 // environment inherited by helpers, browsers and other apps we start.
 function takeProviderEnvironment(env) {
   const settings = Object.create(null);
-  const names = new Set(Object.values(variables));
+  const names = new Set([
+    ...Object.values(variables),
+    ...Object.values(pluralVariables),
+  ]);
   for (const name of [...names, "OPENSKY_CUSTOM_BASE_URL", "OPENSKY_MODEL"]) {
     if (env[name] !== undefined) settings[name] = env[name];
   }
   // Windows names are case-insensitive. A spread copy of process.env isn't.
   for (const name of Object.keys(env)) {
-    if (names.has(name.toUpperCase()) || /_API_KEY$/i.test(name))
+    if (names.has(name.toUpperCase()) || /_API_KEYS?$/i.test(name))
       delete env[name];
   }
   return settings;
+}
+function hasEnvKey(id, env = process.env) {
+  const singular = variables[id];
+  const plural = pluralVariables[id];
+  if (plural && parseKeyList(env[plural]).length > 0) return true;
+  return Boolean(singular && env[singular]);
+}
+function envKeyValue(id, env = process.env) {
+  const singular = variables[id];
+  const plural = pluralVariables[id];
+  if (plural && parseKeyList(env[plural]).length > 0) {
+    return parseKeyList([env[plural], singular && env[singular]]).join(",");
+  }
+  return singular ? env[singular] : "";
 }
 const liveModels = {
   gemini: ["gemini-4-live", "gemini-3.8-live"],
@@ -109,7 +132,7 @@ function availableKey(config, env = process.env) {
     "deepseek",
     "trustedrouter",
     "groq",
-  ].find((id) => env[variables[id]] || config[slots[id]]);
+  ].find((id) => hasEnvKey(id, env) || config[slots[id]]);
 }
 function modelSettings(config, env = process.env) {
   return {
@@ -138,6 +161,8 @@ function activeVariable(id, config, env) {
     return null;
   const slot = slots[id];
   if (config[slot] && config.enteredKeys?.includes(slot)) return null;
+  const plural = pluralVariables[id];
+  if (plural && parseKeyList(env[plural]).length > 0) return plural;
   return env[variables[id]] ? variables[id] : null;
 }
 // Without the saved key, the one set on the computer counts again.
@@ -162,7 +187,7 @@ function credentials(config, env = process.env) {
 function readKey(id, config, storage, env = process.env) {
   if (!Object.hasOwn(slots, id)) return null;
   const variable = activeVariable(id, config, env);
-  if (variable) return env[variable];
+  if (variable) return envKeyValue(id, env);
   const value = config[slots[id]];
   if (!value) return "";
   const secret = storage.decryptString(Buffer.from(value, "base64"));
@@ -241,37 +266,45 @@ function saveConfig(config, prefs, storage, env = process.env) {
     if (key) {
       // Someone who enters a key wants that one, whatever is set already.
       const replaces = activeVariable(id, next, env);
-      if (id !== "groq" && id !== "custom" && key.startsWith("gsk_"))
-        throw Error("Choose Groq for this key.");
-      if (
-        id !== "trustedrouter" &&
-        id !== "custom" &&
-        key.startsWith("sk-tr-v1-")
-      )
-        throw Error("Choose TrustedRouter for this key.");
-      if (id !== "vercel" && id !== "custom" && /^vck[_-]/.test(key))
-        throw Error("Choose Vercel AI Gateway for this key.");
-      if (id === "vercel" && /^(sk-|AIza|AQ\.|vcp_|gsk_)/.test(key))
-        throw Error("Use a Vercel AI Gateway API key.");
-      if (
-        ["openai", "api", "deepseek", "trustedrouter", "groq"].includes(id) &&
-        key.startsWith("sk-or-")
-      )
-        throw Error("Choose OpenRouter for this key.");
-      if (
-        ["deepseek", "trustedrouter", "groq"].includes(id) &&
-        key.startsWith("sk-proj-")
-      )
-        throw Error("Choose OpenAI for this key.");
-      if (slot === "routerSecret" && !key.startsWith("sk-or-"))
-        throw Error("Use an OpenRouter key beginning with sk-or-.");
-      if (["gemini", "google"].includes(id) && key.startsWith("sk-"))
-        throw Error("Use a Gemini API key from Google AI Studio.");
-      if (
-        ["openai", "api", "deepseek", "trustedrouter", "groq"].includes(id) &&
-        /^(AIza|AQ\.)/.test(key)
-      )
-        throw Error("Choose Google for this key.");
+      const parsed = parseKeyList(key);
+      const samples = ["google", "gemini", "groq"].includes(id)
+        ? parsed.length
+          ? parsed
+          : [key]
+        : [parsed[0] ?? key];
+      for (const sample of samples) {
+        if (id !== "groq" && id !== "custom" && sample.startsWith("gsk_"))
+          throw Error("Choose Groq for this key.");
+        if (
+          id !== "trustedrouter" &&
+          id !== "custom" &&
+          sample.startsWith("sk-tr-v1-")
+        )
+          throw Error("Choose TrustedRouter for this key.");
+        if (id !== "vercel" && id !== "custom" && /^vck[_-]/.test(sample))
+          throw Error("Choose Vercel AI Gateway for this key.");
+        if (id === "vercel" && /^(sk-|AIza|AQ\.|vcp_|gsk_)/.test(sample))
+          throw Error("Use a Vercel AI Gateway API key.");
+        if (
+          ["openai", "api", "deepseek", "trustedrouter", "groq"].includes(id) &&
+          sample.startsWith("sk-or-")
+        )
+          throw Error("Choose OpenRouter for this key.");
+        if (
+          ["deepseek", "trustedrouter", "groq"].includes(id) &&
+          sample.startsWith("sk-proj-")
+        )
+          throw Error("Choose OpenAI for this key.");
+        if (slot === "routerSecret" && !sample.startsWith("sk-or-"))
+          throw Error("Use an OpenRouter key beginning with sk-or-.");
+        if (["gemini", "google"].includes(id) && sample.startsWith("sk-"))
+          throw Error("Use a Gemini API key from Google AI Studio.");
+        if (
+          ["openai", "api", "deepseek", "trustedrouter", "groq"].includes(id) &&
+          /^(AIza|AQ\.)/.test(sample)
+        )
+          throw Error("Choose Google for this key.");
+      }
       if (
         !storage.isEncryptionAvailable() ||
         (typeof storage.getSelectedStorageBackend === "function" &&
@@ -286,7 +319,7 @@ function saveConfig(config, prefs, storage, env = process.env) {
       next[slot] = storage.encryptString(secret).toString("base64");
       if (replaces) next.enteredKeys = [...(next.enteredKeys ?? []), slot];
     }
-    if (id !== "custom" && !env[variables[id]] && !next[slot] && !remove)
+    if (id !== "custom" && !hasEnvKey(id, env) && !next[slot] && !remove)
       throw Error("Enter your " + names[id] + " API key.");
     if (remove && !key) next.autoListen = false;
   }

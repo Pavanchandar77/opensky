@@ -8,6 +8,12 @@ const {
 } = require("./chat-stream");
 const { googleLocationError, openaiLocationError } = require("./trouble");
 const { desktopTool } = require("./zoom");
+const {
+  parseKeyList,
+  getPool,
+  fetchWithKeyPool,
+  groqFallbackAvailable,
+} = require("./key-pool");
 
 // OpenAI's current models only call tools through the Responses API. The rest
 // of a request is the same as for the other services, so translate both ways.
@@ -153,8 +159,75 @@ class Google extends WhisperGateway {
   options() {
     return { reasoning_effort: "low" };
   }
+  async send(url, init) {
+    const keys = parseKeyList(this.key);
+    if (!keys.length) return super.send(url, init);
+    const hasFallback = groqFallbackAvailable({
+      groqFallback: this.groqFallback,
+      groqKey: this.groqKey,
+    });
+    if (keys.length === 1 && !hasFallback) {
+      this._usedGroqFallback = false;
+      return super.send(url, {
+        ...init,
+        headers: { ...init.headers, Authorization: "Bearer " + keys[0] },
+      });
+    }
+    const pool = getPool("google", keys);
+    let result;
+    let googleExhausted = false;
+    try {
+      result = await fetchWithKeyPool(this.request, url, init, pool);
+      googleExhausted = result.exhausted;
+    } catch (error) {
+      if (!error?.exhausted) throw error;
+      googleExhausted = true;
+    }
+    if (!googleExhausted) {
+      this._usedGroqFallback = false;
+      return result.response;
+    }
+    if (
+      groqFallbackAvailable({
+        groqFallback: this.groqFallback,
+        groqKey: this.groqKey,
+      })
+    ) {
+      result?.response?.body?.cancel?.().catch(() => {});
+      const groqKeys = parseKeyList(this.groqKey);
+      const groqPool = getPool("groq", groqKeys);
+      const { Groq, groqVisionModel } = require("./groq");
+      const body = JSON.parse(init.body);
+      delete body.reasoning_effort;
+      body.model = groqVisionModel(this.groqModel);
+      this._usedGroqFallback = true;
+      try {
+        const groqResult = await fetchWithKeyPool(
+          this.request,
+          Groq.endpoint,
+          { ...init, body: JSON.stringify(body) },
+          groqPool,
+        );
+        if (groqResult.exhausted && groqResult.response?.status !== 429) {
+          groqResult.response?.body?.cancel?.().catch(() => {});
+          return new Response(null, { status: 429 });
+        }
+        return groqResult.response;
+      } catch (error) {
+        if (error?.exhausted) return new Response(null, { status: 429 });
+        throw error;
+      }
+    }
+    this._usedGroqFallback = false;
+    if (result?.response) {
+      if (result.response.status === 429) return result.response;
+      result.response.body?.cancel?.().catch(() => {});
+    }
+    return new Response(null, { status: 429 });
+  }
   // A wrong or expired key can get a 400, and a leaked one gets a 403.
   async refused(res, signal, label) {
+    if (this._usedGroqFallback) return serviceError("Groq", res.status);
     if (res.status === 403) return serviceError(label, 401);
     if (res.status !== 400) return super.refused(res, signal, label);
     const { reason } = await refusal(res, signal);

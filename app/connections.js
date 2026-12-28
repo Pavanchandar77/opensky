@@ -2,6 +2,7 @@ const { serviceName } = require("./ai");
 const { untrusted } = require("./certificates");
 const { googleLocationError, openaiLocationError } = require("./trouble");
 const { wholeMessage, refusal } = require("./chat-stream");
+const { parseKeyList } = require("./key-pool");
 const {
   normalizeBaseUrl,
   chatCompletionsPath,
@@ -42,7 +43,13 @@ function unanswered(error, provider, text, values) {
       )
     : new Refused(text, values);
 }
-async function checkKey(id, model, key, request = fetch) {
+async function checkSingleKey(
+  id,
+  model,
+  key,
+  request = fetch,
+  retry429 = false,
+) {
   const service = serviceName(id);
   const values = { service };
   // TrustedRouter lists its models to anyone, so only a real request can tell.
@@ -77,6 +84,10 @@ async function checkKey(id, model, key, request = fetch) {
     );
   });
   const { status } = response;
+  if (status === 429 && retry429) {
+    response.body?.cancel().catch(() => {});
+    return "rate_limited";
+  }
   // A Google 400 or an OpenAI 403 can also mean that it's unavailable in this
   // location. OpenAI uses the same status for a model this key can't use.
   const google = header === "x-goog-api-key" && status === 400;
@@ -115,6 +126,21 @@ async function checkKey(id, model, key, request = fetch) {
       "{service} didn’t accept the request. Check your access or try again.",
       values,
     );
+}
+
+async function checkKey(id, model, key, request = fetch) {
+  const parsed = parseKeyList(key);
+  const candidates = parsed.length ? parsed : [key];
+  for (let i = 0; i < candidates.length; i++) {
+    const result = await checkSingleKey(
+      id,
+      model,
+      candidates[i],
+      request,
+      i + 1 < candidates.length,
+    );
+    if (result !== "rate_limited") return;
+  }
 }
 
 // Red on the left, blue on the right. Only a model that sees can say so.

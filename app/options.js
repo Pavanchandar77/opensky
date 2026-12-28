@@ -8,6 +8,7 @@ const options = {
   voice: flag,
   autoListen: flag,
   localVoice: flag,
+  groqFallback: flag,
   slow: flag,
   shareControls: flag,
   oneWindow: flag,

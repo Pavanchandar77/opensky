@@ -797,6 +797,23 @@ const screens = {
         ),
       );
     }
+    field.onpaste = (event) => {
+      const text = event.clipboardData?.getData?.("text/plain");
+      if (typeof text !== "string" || !/[\r\n]/.test(text)) return;
+      event.preventDefault();
+      const joined = text
+        .split(/\r\n?|\n/)
+        .map((line) => line.trim().replace(/^,+|,+$/g, ""))
+        .filter(Boolean)
+        .join(",");
+      const start = field.selectionStart ?? field.value.length;
+      const end = field.selectionEnd ?? field.value.length;
+      field.value =
+        field.value.slice(0, start) + joined + field.value.slice(end);
+      const caret = start + joined.length;
+      field.setSelectionRange?.(caret, caret);
+      read();
+    };
     field.oninput = read;
     field.onkeydown = (event) => {
       if (event.key === "Enter" && !next.disabled) next.click();

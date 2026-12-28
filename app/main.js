@@ -3545,6 +3545,8 @@ function connect() {
     speed: config.speed,
     groqKey: readKey("groq", config, safeStorage, providerEnv),
     groqVoice: config.groqVoice,
+    groqFallback: config.groqFallback,
+    groqModel: modelSettings(config, providerEnv).groq,
     selected: (model, models) => {
       chosen = model;
       heardBy(models);

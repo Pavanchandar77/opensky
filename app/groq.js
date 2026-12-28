@@ -1,7 +1,9 @@
 const { WhisperGateway } = require("./vercel");
 const { complete } = require("./complete");
 const { ready, transcribe } = require("./local-services");
-const { validModel, hasCapability } = require("./providers");
+const { validModel, hasCapability, defaults } = require("./providers");
+const { serviceError } = require("./chat-stream");
+const { parseKeyList, getPool, fetchWithKeyPool } = require("./key-pool");
 
 const base = "https://api.groq.com/openai/v1";
 const visionModelPattern = /(?:llama-?4-(?:scout|maverick)|vision|llava)/i;
@@ -18,13 +20,46 @@ function isUsableGroqVisionModel(model) {
   return visionModelPattern.test(model.id);
 }
 
+function groqVisionModel(model) {
+  if (
+    typeof model === "string" &&
+    validModel("groq", model) &&
+    !nonVisionModelPattern.test(model) &&
+    visionModelPattern.test(model)
+  ) {
+    return model;
+  }
+  return defaults.groq;
+}
+
 async function groqModels(key, request = fetch) {
-  if (!key) return [];
-  const response = await request(base + "/models", {
-    headers: { Authorization: "Bearer " + key },
-    signal: AbortSignal.timeout(8000),
-    redirect: "error",
-  });
+  const keys = parseKeyList(key);
+  if (!keys.length) return [];
+  let response;
+  if (keys.length === 1) {
+    response = await request(base + "/models", {
+      headers: { Authorization: "Bearer " + keys[0] },
+      signal: AbortSignal.timeout(8000),
+      redirect: "error",
+    });
+  } else {
+    const pool = getPool("groq", keys);
+    try {
+      ({ response } = await fetchWithKeyPool(
+        request,
+        base + "/models",
+        {
+          headers: {},
+          signal: AbortSignal.timeout(8000),
+          redirect: "error",
+        },
+        pool,
+      ));
+    } catch (error) {
+      if (error?.exhausted) throw Error("Groq model list unavailable.");
+      throw error;
+    }
+  }
   if (!response.ok) throw Error("Groq model list unavailable.");
   const { data } = await response.json();
   if (!Array.isArray(data)) return [];
@@ -56,7 +91,8 @@ async function transcribeWithGroq(
   options = {},
   requestArg = options.request || fetch,
 ) {
-  if (!key) throw Error("Check your Groq API key.");
+  const keys = parseKeyList(key);
+  if (!keys.length) throw Error("Check your Groq API key.");
   const request = typeof options === "function" ? options : requestArg;
   const opts = typeof options === "function" ? {} : options;
   const form = new FormData();
@@ -66,13 +102,37 @@ async function transcribeWithGroq(
     form.append("language", opts.language);
   form.append("response_format", "json");
 
-  const response = await request(Groq.transcriptionEndpoint, {
-    method: "POST",
-    headers: { Authorization: "Bearer " + key },
-    body: form,
-    redirect: "error",
-    signal: opts.signal ?? AbortSignal.timeout(15000),
-  });
+  let response;
+  const signal = opts.signal ?? AbortSignal.timeout(15000);
+  if (keys.length === 1) {
+    response = await request(Groq.transcriptionEndpoint, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + keys[0] },
+      body: form,
+      redirect: "error",
+      signal,
+    });
+  } else {
+    const pool = getPool("groq", keys);
+    try {
+      ({ response } = await fetchWithKeyPool(
+        request,
+        Groq.transcriptionEndpoint,
+        {
+          method: "POST",
+          headers: {},
+          body: form,
+          redirect: "error",
+          signal,
+        },
+        pool,
+      ));
+    } catch (error) {
+      if (error?.exhausted)
+        throw Error("Groq rate limit reached. Try again shortly.");
+      throw error;
+    }
+  }
   if (!response.ok) {
     if (response.status === 401 || response.status === 403)
       throw Error("Check your Groq API key.");
@@ -96,7 +156,7 @@ function createVoiceTranscriber({
   localTranscribe,
   request = fetch,
 } = {}) {
-  const useGroq = Boolean(groqKey) && groqVoice !== false;
+  const useGroq = parseKeyList(groqKey).length > 0 && groqVoice !== false;
   return async (audio, signal, clip) => {
     if (useGroq) {
       try {
@@ -144,8 +204,42 @@ class Groq extends WhisperGateway {
     );
   }
 
+  async send(url, init) {
+    const keys = parseKeyList(this.key);
+    if (!keys.length) return super.send(url, init);
+    if (keys.length === 1) {
+      return super.send(url, {
+        ...init,
+        headers: { ...init.headers, Authorization: "Bearer " + keys[0] },
+      });
+    }
+    const pool = getPool("groq", keys);
+    try {
+      const { response, exhausted } = await fetchWithKeyPool(
+        this.request,
+        url,
+        init,
+        pool,
+      );
+      if (exhausted && response?.status !== 429) {
+        response?.body?.cancel?.().catch(() => {});
+        return new Response(null, { status: 429 });
+      }
+      return response;
+    } catch (error) {
+      if (error?.exhausted) return new Response(null, { status: 429 });
+      throw error;
+    }
+  }
+
+  async refused(res, signal, label) {
+    if (res.status === 429) return serviceError(label, 429);
+    return super.refused(res, signal, label);
+  }
+
   voiceReady() {
-    if (this.groqKey && this.groqVoice !== false) return Promise.resolve();
+    if (parseKeyList(this.groqKey).length > 0 && this.groqVoice !== false)
+      return Promise.resolve();
     return ready("whisper", this.request);
   }
 }
@@ -153,6 +247,7 @@ class Groq extends WhisperGateway {
 module.exports = {
   Groq,
   groqModels,
+  groqVisionModel,
   transcribeWithGroq,
   createVoiceTranscriber,
 };
